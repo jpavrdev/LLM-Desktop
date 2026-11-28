@@ -59,8 +59,9 @@ para uma pasta fora dela. A compilação gera vários GB de arquivos temporário
 Na primeira vez o programa abre em Configurações. Cole a chave da API da Z.ai. A chave fica
 escondida por padrão; o ícone do olho a mostra e o botão ao lado a copia.
 
-Para tarefas com arquivos, escolha uma pasta de trabalho no painel esquerdo. O assistente só
-lê e altera arquivos dentro dela.
+Para tarefas com arquivos, escolha uma pasta de trabalho no painel esquerdo. As ferramentas de
+arquivo só leem e alteram o que está dentro dela. Os comandos que o assistente roda não têm esse
+limite: quem os controla é o modo de permissão.
 
 ## Como usar
 
@@ -132,32 +133,36 @@ e a descrição entram no prompt; o resto é carregado quando o modelo chama `lo
 
 A chave fica em texto puro no `config.json`. Não compartilhe esse arquivo.
 
-As mensagens, o conteúdo dos arquivos lidos e o texto das páginas visitadas são enviados à
-Z.ai, que processa o modelo.
+As mensagens, o conteúdo dos arquivos lidos e o texto das páginas visitadas vão para a Z.ai,
+que é quem executa o modelo.
 
 ## Estrutura do projeto
 
 ```
 src/
-  main.rs      abre a janela
-  ui/          interface (egui)
-               shell.rs       barra do topo, conversa, caixa de mensagem
-               chat_view.rs   mensagens, etapas, cartões de pedido
-               browser.rs     navegador embutido (WebView2)
-               bottom_bar.rs  barra de status e menus
-               md.rs          renderização de Markdown
-               sidebar.rs, settings.rs, usage_view.rs, icons.rs, theme.rs
-  agent.rs     loop do agente: chama o modelo, roda as ferramentas, repete
-  api.rs       cliente da API com streaming
-  sse.rs       leitor do formato de streaming
-  browser.rs   comandos do navegador e os scripts que agem na página
-  tools.rs     ferramentas de arquivo, comando e navegador
-  usage.rs     limites e consumo do plano
-  skills.rs    carrega as skills
-  extract.rs   extrai texto de PDF, DOCX, PPTX, XLSX e texto
-  model.rs     conversas, turnos e blocos de conteúdo
-  store.rs     salva e carrega conversas
-  config.rs    configurações
+  main.rs       abre a janela
+  agent.rs      loop do agente: chama o modelo, roda as ferramentas, repete
+  api.rs        cliente da API com streaming
+  sse.rs        leitor do formato de streaming
+  browser.rs    comandos do navegador e os scripts que agem na página
+  tools.rs      ferramentas de arquivo, comando e navegador
+  usage.rs      limites e consumo do plano
+  skills.rs     carrega as skills
+  extract.rs    extrai texto de PDF, DOCX, PPTX, XLSX e texto
+  model.rs      conversas, turnos e blocos de conteúdo
+  store.rs      salva e carrega conversas
+  config.rs     configurações
+  ui/
+    mod.rs          estado do aplicativo
+    shell.rs        barra do topo, conversa, caixa de mensagem
+    chat_view.rs    mensagens, etapas, cartões de pedido
+    browser.rs      navegador embutido (WebView2)
+    bottom_bar.rs   barra de status e menus
+    sidebar.rs      lista de conversas e pasta de trabalho
+    settings.rs     janela de Configurações
+    usage_view.rs   anel de uso e card de limites
+    md.rs           renderização de Markdown
+    icons.rs, theme.rs
 skills/        skills que acompanham o programa
 scripts/       utilitários de teste
 ```
@@ -170,8 +175,11 @@ thread da interface e espera a resposta.
 
 ```
 cargo test                            # testes rápidos, sem rede
-cargo test -- --ignored --nocapture   # testes contra a Z.ai de verdade (gastam cota)
+cargo test -- --ignored --nocapture   # testes contra a Z.ai de verdade
 ```
+
+Os testes contra a Z.ai leem a chave do `config.json`, trabalham numa pasta temporária e
+gastam cota do plano.
 
 ## Limitações
 
