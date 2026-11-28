@@ -1,0 +1,677 @@
+//! Estado do aplicativo e a lógica que liga a interface ao agente.
+
+mod bottom_bar;
+#[cfg(windows)]
+mod browser;
+mod chat_view;
+mod icons;
+mod md;
+mod settings;
+mod shell;
+mod sidebar;
+pub mod theme;
+mod usage_view;
+
+use crate::agent::{self, Event, Request};
+use crate::api::Client;
+use crate::config::{self, Config};
+use crate::model::{self, Block, Conversation, Role, Turn};
+use crate::skills::{self, Skill};
+use crate::store::{ConversationMeta, Store};
+use crate::tools::{self, ToolContext};
+use crate::usage::{self, UsageReport};
+use chat_view::{Item, Pending};
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Mensagem escrita enquanto o assistente ainda trabalhava; vai em seguida.
+pub struct QueuedMessage {
+    pub text: String,
+    pub attachments: Vec<PathBuf>,
+}
+
+pub struct App {
+    pub app_dir: PathBuf,
+    pub cfg: Config,
+    /// Cópia em edição dentro da janela de configurações.
+    pub draft: Config,
+    pub store: Option<Store>,
+    pub skills: Vec<Skill>,
+
+    /// Texto do filtro "Procurar" e se o campo está aberto.
+    pub search: String,
+    pub search_open: bool,
+
+    pub conversations: Vec<ConversationMeta>,
+    pub current: Option<Conversation>,
+    /// Conversa para a qual a execução em andamento pertence.
+    pub run_on: Option<String>,
+
+    pub input: String,
+    /// Mensagem a enviar sozinha na primeira tela (variável GLM_DESKTOP_ENVIAR),
+    /// para testar a interface sem precisar de cliques.
+    pub auto_submit: Option<String>,
+    pub attachments: Vec<PathBuf>,
+    pub busy: bool,
+    pub engine: agent::Engine,
+    pub rx: Option<Receiver<Event>>,
+    pub always_allow: Arc<Mutex<HashSet<String>>>,
+    /// Itens da execução em andamento, ainda não salvos na conversa.
+    pub live: Vec<Item>,
+    pub pending: Vec<Pending>,
+    /// Mensagem destacada acima da entrada: (texto, é erro).
+    pub banner: Option<(String, bool)>,
+    pub scroll_to_bottom: bool,
+    pub want_focus: bool,
+
+    pub show_settings: bool,
+    /// Se a chave da API aparece aberta (em vez de escondida) nas configurações.
+    pub show_api_key: bool,
+    /// Modo de permissão em vigor (Automático, Manual…). Vale enquanto o
+    /// aplicativo estiver aberto; volta ao padrão na próxima vez.
+    pub mode: agent::PermissionMode,
+    /// Confirmação pedida antes de ligar "Ignorar permissões".
+    pub confirm_bypass: bool,
+    /// Menu da barra de rodapé a manter aberto, só para conferir o visual
+    /// (GLM_DESKTOP_PREVIA=modelo, nivel ou modo).
+    pub preview_menu: Option<String>,
+    /// Quando começou a resposta em andamento, para o cronômetro de "Pensando".
+    pub turn_started: Option<Instant>,
+    /// Mensagens enfileiradas para depois da resposta atual.
+    pub queued: VecDeque<QueuedMessage>,
+    /// Marca que a resposta terminou e a fila pode andar.
+    pub send_queued: bool,
+    pub confirm_delete: Option<(String, Instant)>,
+
+    /// Se o campo de mensagem estava com o foco no quadro anterior; só então o
+    /// Enter envia (senão ele seria do campo que tem o foco, como o endereço).
+    pub message_focused: bool,
+
+    /// Navegador embutido: o lado do agente, os comandos que chegam, os que
+    /// ainda não foram atendidos e o estado do painel.
+    pub browser: crate::browser::Handle,
+    pub browser_rx: Receiver<crate::browser::Envelope>,
+    pub browser_queue: VecDeque<crate::browser::Envelope>,
+    pub browser_open: bool,
+    pub browser_address: String,
+    pub address_focused: bool,
+    #[cfg(windows)]
+    pub browser_view: Option<browser::View>,
+    /// Alça da janela do Windows, de onde o WebView2 precisa para se ligar.
+    #[cfg(windows)]
+    pub window: Option<isize>,
+
+    /// Uso do plano na Z.ai (limites e consumo), buscado em outra thread.
+    pub usage: Option<UsageReport>,
+    pub usage_error: Option<String>,
+    pub usage_rx: Option<Receiver<Result<UsageReport, String>>>,
+    pub usage_in_flight: Arc<AtomicBool>,
+    pub last_usage_fetch: Option<Instant>,
+    /// Marca que uma resposta terminou, para buscar o uso de novo.
+    pub usage_dirty: bool,
+    pub show_usage: bool,
+}
+
+impl App {
+    /// `open_id`: conversa salva para abrir logo no início (opção `--open`).
+    pub fn new(cc: &eframe::CreationContext<'_>, open_id: Option<String>) -> Self {
+        theme::install(&cc.egui_ctx);
+        let app_dir = config::ensure_app_dir().unwrap_or_else(|_| config::app_dir());
+        let _ = skills::ensure_builtin(&app_dir);
+        let skills = skills::load_all(&app_dir);
+        let store = Store::new(&app_dir).ok();
+        let conversations = store.as_ref().map(Store::list).unwrap_or_default();
+        let cfg = Config::load();
+        let missing_key = !config::is_ready(&cfg);
+        // O WebView2 do navegador embutido precisa do COM em modo de apartamento
+        // único nesta thread. Se já estiver inicializado, a chamada não faz nada.
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+        }
+        let (browser, browser_rx) = crate::browser::Handle::new();
+        let mut app = App {
+            draft: cfg.clone(),
+            app_dir,
+            cfg,
+            store,
+            skills,
+            search: String::new(),
+            search_open: false,
+            conversations,
+            current: None,
+            run_on: None,
+            input: String::new(),
+            auto_submit: std::env::var("GLM_DESKTOP_ENVIAR")
+                .ok()
+                .filter(|t| !t.trim().is_empty()),
+            attachments: Vec::new(),
+            busy: false,
+            engine: agent::Engine::new(),
+            rx: None,
+            always_allow: Arc::new(Mutex::new(HashSet::new())),
+            live: Vec::new(),
+            pending: Vec::new(),
+            banner: if missing_key {
+                Some((
+                    "Antes de conversar, informe a chave da API da Z.ai nas configurações."
+                        .to_string(),
+                    true,
+                ))
+            } else {
+                None
+            },
+            scroll_to_bottom: false,
+            want_focus: true,
+            show_settings: missing_key,
+            show_api_key: false,
+            mode: agent::PermissionMode::Automatic,
+            confirm_bypass: false,
+            preview_menu: None,
+            turn_started: None,
+            queued: VecDeque::new(),
+            send_queued: false,
+            confirm_delete: None,
+            message_focused: false,
+            browser,
+            browser_rx,
+            browser_queue: VecDeque::new(),
+            browser_open: false,
+            browser_address: String::new(),
+            address_focused: false,
+            #[cfg(windows)]
+            browser_view: None,
+            #[cfg(windows)]
+            window: None,
+            usage: None,
+            usage_error: None,
+            usage_rx: None,
+            usage_in_flight: Arc::new(AtomicBool::new(false)),
+            last_usage_fetch: None,
+            usage_dirty: false,
+            show_usage: false,
+        };
+        if let Some(id) = open_id {
+            app.open_conversation(&id);
+        }
+        // Modo de prévia, só em compilação de teste: mostra os cartões de pedido
+        // sem precisar de uma execução de verdade (GLM_DESKTOP_PREVIA=aprovacao|pergunta).
+        #[cfg(debug_assertions)]
+        match std::env::var("GLM_DESKTOP_PREVIA").as_deref() {
+            Ok("aprovacao") => app.pending.push(Pending::Approval {
+                id: "previa".to_string(),
+                summary: "Gravar o arquivo relatorio.html".to_string(),
+            }),
+            Ok("pergunta") => app.pending.push(Pending::Question {
+                id: "previa".to_string(),
+                question: "Pode colar a descrição da vaga?".to_string(),
+            }),
+            Ok("uso") => app.show_usage = true,
+            Ok("navegador") => app.browser_open = true,
+            Ok("modelo" | "nivel" | "modo" | "ignorar") => {
+                let which = std::env::var("GLM_DESKTOP_PREVIA").unwrap_or_default();
+                if which == "ignorar" {
+                    app.confirm_bypass = true;
+                } else {
+                    app.preview_menu = Some(which);
+                }
+            }
+            Ok("config") => {
+                // Mostra a janela com uma chave de exemplo, nunca a chave de verdade.
+                app.open_settings();
+                app.draft.api_key = "exemplo-de-chave-abcdef0123456789".to_string();
+                app.show_api_key = true;
+            }
+            _ => {}
+        }
+        app
+    }
+
+    // ---------- Conversas ----------
+
+    pub fn new_conversation(&mut self) {
+        self.leave_current();
+        self.current = Some(Conversation::new());
+        self.banner = None;
+        self.want_focus = true;
+    }
+
+    pub fn open_conversation(&mut self, id: &str) {
+        if self.current.as_ref().map(|c| c.id.as_str()) == Some(id) {
+            return;
+        }
+        self.leave_current();
+        self.current = self.store.as_ref().and_then(|s| s.load(id));
+        self.banner = None;
+        self.scroll_to_bottom = true;
+        self.want_focus = true;
+    }
+
+    /// Troca de conversa com uma execução rodando: a execução é cancelada, e o
+    /// que ela já produziu é guardado quando o aviso de término chegar.
+    fn leave_current(&mut self) {
+        if self.busy {
+            self.engine.cancel();
+        }
+        self.busy = false;
+        self.live.clear();
+        self.pending.clear();
+        self.turn_started = None;
+        // O que estava na fila era para a conversa anterior.
+        self.queued.clear();
+        self.scroll_to_bottom = false;
+    }
+
+    pub fn delete_conversation(&mut self, id: &str) {
+        if let Some(store) = &self.store {
+            let _ = store.delete(id);
+        }
+        if self.current.as_ref().map(|c| c.id.as_str()) == Some(id) {
+            self.leave_current();
+            self.current = None;
+        }
+        self.refresh_list();
+    }
+
+    pub fn refresh_list(&mut self) {
+        self.conversations = self.store.as_ref().map(Store::list).unwrap_or_default();
+    }
+
+    pub fn save_current(&mut self) {
+        if let (Some(current), Some(store)) = (&mut self.current, &self.store) {
+            let _ = store.save(current);
+        }
+        self.refresh_list();
+    }
+
+    // ---------- Execução ----------
+
+    fn start_run(&mut self, ctx: &egui::Context) {
+        let Some(current) = &self.current else {
+            return;
+        };
+        let (tx, rx): (Sender<Event>, Receiver<Event>) = std::sync::mpsc::channel();
+        let system = agent::system_prompt(
+            self.cfg.workspace.as_deref(),
+            &skills::index_prompt(&self.skills),
+            self.mode,
+        );
+        let client = Client::new(
+            &self.cfg.base_url,
+            &self.cfg.api_key,
+            &self.cfg.model,
+            self.cfg.max_tokens,
+        )
+        .with_effort(self.cfg.effort());
+        let tool_ctx = ToolContext {
+            workspace: self.cfg.workspace.clone().unwrap_or_default(),
+            skills: self.skills.clone(),
+            browser: Some(self.browser.clone()),
+            mode: self.mode,
+        };
+        self.engine = agent::Engine::new();
+        agent::spawn(Request {
+            engine: self.engine.clone(),
+            client,
+            system,
+            tool_defs: tools::definitions(),
+            tool_ctx,
+            history: current.messages.clone(),
+            always_allow: self.always_allow.clone(),
+            tx,
+            egui: ctx.clone(),
+        });
+        self.rx = Some(rx);
+        self.busy = true;
+        self.turn_started = Some(Instant::now());
+        self.live.clear();
+        self.pending.clear();
+        self.banner = None;
+        self.run_on = Some(current.id.clone());
+    }
+
+    /// Envia o texto da caixa de entrada: como resposta a uma pergunta pendente,
+    /// como uma nova mensagem ou, com o assistente ocupado, para a fila.
+    pub fn submit(&mut self, ctx: &egui::Context) {
+        let text = self.input.trim().to_string();
+
+        // Responder a uma pergunta pendente sempre vale, mesmo com o assistente
+        // ocupado: é justamente o que ele está esperando.
+        if let Some(pending) = self
+            .pending
+            .iter()
+            .position(|p| matches!(p, Pending::Question { .. }))
+        {
+            if text.is_empty() {
+                return;
+            }
+            if let Pending::Question { id, question } = self.pending.remove(pending) {
+                self.engine.respond(&id, &text);
+                self.live.push(Item::Assistant {
+                    text: format!("**Pergunta:** {question}"),
+                    thinking: String::new(),
+                    usage: None,
+                    thinking_ms: None,
+                });
+                self.live.push(Item::User {
+                    text: text.clone(),
+                    attachments: Vec::new(),
+                });
+            }
+            self.input.clear();
+            self.want_focus = true;
+            self.scroll_to_bottom = true;
+            return;
+        }
+
+        if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+
+        if self.busy {
+            // Enfileira: vai logo depois da resposta que está em andamento.
+            self.queued.push_back(QueuedMessage {
+                text,
+                attachments: std::mem::take(&mut self.attachments),
+            });
+            self.input.clear();
+            self.want_focus = true;
+            self.scroll_to_bottom = true;
+            return;
+        }
+        if !config::is_ready(&self.cfg) {
+            self.open_settings();
+            return;
+        }
+        if self.current.is_none() {
+            self.current = Some(Conversation::new());
+        }
+        let Some(current) = self.current.as_mut() else {
+            return;
+        };
+
+        let mut content = vec![Block::Text { text }];
+        let mut names = Vec::new();
+        for path in std::mem::take(&mut self.attachments) {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let body = crate::extract::extract(&path)
+                .unwrap_or_else(|e| format!("Não foi possível ler o arquivo: {e}"));
+            content.push(Block::Text {
+                text: format!("<arquivo_anexado nome=\"{name}\">\n{body}\n</arquivo_anexado>"),
+            });
+            names.push(name);
+        }
+
+        let first = current.messages.is_empty();
+        current.messages.push(Turn {
+            role: Role::User,
+            content,
+            attachments: names,
+            usage: None,
+            thinking_ms: None,
+        });
+        if first {
+            current.refresh_title();
+        }
+        current.updated_at = model::now_secs();
+        self.save_current();
+
+        self.input.clear();
+        self.want_focus = true;
+        self.scroll_to_bottom = true;
+        self.start_run(ctx);
+    }
+
+    pub fn cancel_run(&mut self) {
+        if self.busy {
+            self.engine.cancel();
+        }
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::ResponseStarted => {
+                chat_view::start_response(&mut self.live);
+                self.turn_started = Some(Instant::now());
+            }
+            Event::Text(delta) => {
+                if let Item::Assistant { text, .. } = chat_view::push_text_target(&mut self.live) {
+                    text.push_str(&delta);
+                }
+                self.scroll_to_bottom = true;
+            }
+            Event::Thinking(delta) => {
+                if let Item::Assistant { thinking, .. } =
+                    chat_view::push_text_target(&mut self.live)
+                {
+                    thinking.push_str(&delta);
+                }
+                self.scroll_to_bottom = true;
+            }
+            Event::ToolStarted { id, name, input } => {
+                let summary = tools::summarize(&name, &input);
+                self.live.push(Item::Tool {
+                    id,
+                    name,
+                    summary,
+                    input,
+                    output: None,
+                    is_error: false,
+                });
+                self.scroll_to_bottom = true;
+            }
+            Event::ToolFinished {
+                id,
+                output,
+                is_error,
+            } => chat_view::finish_tool(&mut self.live, &id, &output, is_error),
+            Event::ApprovalRequested { id, summary, .. } => {
+                self.pending.push(Pending::Approval { id, summary });
+                self.scroll_to_bottom = true;
+            }
+            Event::QuestionAsked { id, question } => {
+                self.pending.push(Pending::Question { id, question });
+                self.scroll_to_bottom = true;
+                self.want_focus = true;
+            }
+            Event::Finished {
+                appended,
+                cancelled,
+                notice,
+            } => self.finish(appended, cancelled, notice),
+            Event::Failed(message) => {
+                self.busy = false;
+                self.live.clear();
+                self.pending.clear();
+                self.turn_started = None;
+                // Depois de um erro não manda o que estava na fila: o usuário
+                // decide se quer tentar de novo.
+                self.send_queued = false;
+                self.banner = Some((message, true));
+            }
+        }
+    }
+
+    fn finish(&mut self, appended: Vec<Turn>, cancelled: bool, notice: Option<String>) {
+        let run_on = self.run_on.take();
+        let same =
+            run_on.is_some() && self.current.as_ref().map(|c| c.id.as_str()) == run_on.as_deref();
+        if !same {
+            // O usuário trocou de conversa: guarda o que foi produzido na conversa original.
+            if let (Some(id), Some(store)) = (run_on.as_deref(), self.store.as_ref()) {
+                if let Some(mut conversation) = store.load(id) {
+                    conversation.messages.extend(appended);
+                    let _ = store.save(&conversation);
+                }
+            }
+            self.refresh_list();
+            self.queued.clear();
+            return;
+        }
+        if let Some(current) = &mut self.current {
+            current.messages.extend(appended);
+        }
+        self.busy = false;
+        self.live.clear();
+        self.pending.clear();
+        self.turn_started = None;
+        self.save_current();
+        self.banner = if let Some(notice) = notice {
+            Some((notice, false))
+        } else if cancelled {
+            Some(("Interrompido.".to_string(), false))
+        } else {
+            None
+        };
+        self.scroll_to_bottom = true;
+        self.want_focus = true;
+        self.usage_dirty = true;
+        // Se algo foi enfileirado, parte em seguida, a não ser que o usuário
+        // tenha interrompido. (Um erro chega logo depois e cancela o envio.)
+        self.send_queued = !cancelled;
+    }
+
+    /// Manda a próxima mensagem da fila, se houver.
+    fn send_next_queued(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        if let Some(next) = self.queued.pop_front() {
+            self.input = next.text;
+            self.attachments = next.attachments;
+            self.submit(ctx);
+        }
+    }
+
+    /// Busca o uso do plano em outra thread; o resultado chega por `usage_rx`.
+    pub fn refresh_usage(&mut self, ctx: &egui::Context) {
+        if !config::is_ready(&self.cfg) || self.usage_in_flight.load(Ordering::Relaxed) {
+            return;
+        }
+        self.usage_in_flight.store(true, Ordering::Relaxed);
+        self.last_usage_fetch = Some(Instant::now());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.usage_rx = Some(rx);
+        let base_url = self.cfg.base_url.clone();
+        let api_key = self.cfg.api_key.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = usage::fetch(&base_url, &api_key);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Recebe o resultado da busca do uso e decide quando buscar de novo: na
+    /// abertura, depois de cada resposta, a cada 10 minutos e, com o cartão
+    /// aberto, a cada 2 minutos.
+    fn tick_usage(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.usage_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.usage_in_flight.store(false, Ordering::Relaxed);
+                match result {
+                    Ok(report) => {
+                        self.usage = Some(report);
+                        self.usage_error = None;
+                    }
+                    Err(error) => self.usage_error = Some(error),
+                }
+                ctx.request_repaint();
+            }
+        }
+        if self.usage_in_flight.load(Ordering::Relaxed) || !config::is_ready(&self.cfg) {
+            return;
+        }
+        let elapsed = self
+            .last_usage_fetch
+            .map_or(Duration::MAX, |at| at.elapsed());
+        let periodic = if self.show_usage {
+            elapsed > Duration::from_secs(120)
+        } else {
+            elapsed > Duration::from_secs(600)
+        };
+        let never = self.usage.is_none() && self.usage_error.is_none();
+        if self.usage_dirty || periodic || never {
+            self.usage_dirty = false;
+            self.refresh_usage(ctx);
+        }
+    }
+
+    /// Recebe os eventos da thread do agente. Roda também com a janela em segundo plano.
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.rx.take() else {
+            return;
+        };
+        let mut handled = false;
+        while let Ok(event) = rx.try_recv() {
+            handled = true;
+            self.handle_event(event);
+        }
+        self.rx = Some(rx);
+        if handled {
+            ctx.request_repaint();
+        }
+    }
+
+    fn collect_dropped(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx
+            .input(|i| i.raw.dropped_files.clone())
+            .into_iter()
+            .map(|file| file.path().to_path_buf())
+            .collect();
+        if dropped.is_empty() {
+            return;
+        }
+        for path in dropped {
+            if !self.attachments.contains(&path) {
+                self.attachments.push(path);
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events(ctx);
+        if self.send_queued {
+            self.send_queued = false;
+            self.send_next_queued(ctx);
+        }
+        self.collect_dropped(ctx);
+        self.tick_usage(ctx);
+        // O navegador embutido só trabalha nesta thread.
+        #[cfg(windows)]
+        self.tick_browser(ctx);
+        #[cfg(not(windows))]
+        while let Ok((_, reply)) = self.browser_rx.try_recv() {
+            let _ = reply.send(Err(
+                "O navegador embutido só existe na versão para Windows.".to_string(),
+            ));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let wants_focus = self.want_focus;
+        self.draw(ui, frame);
+        // Depois de clicar dentro do navegador embutido, o teclado fica preso
+        // nele. Qualquer clique na interface devolve o teclado à janela, e o
+        // mesmo vale quando a interface pede o foco para o campo de mensagem.
+        #[cfg(windows)]
+        {
+            let clicked = ui.ctx().input(|input| input.pointer.any_pressed());
+            if clicked || wants_focus {
+                browser::focus_window(self.window, !clicked);
+            }
+        }
+    }
+}

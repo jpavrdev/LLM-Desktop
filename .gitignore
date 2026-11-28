@@ -1,0 +1,6 @@
+/target/
+# Caminho de compilação próprio de cada máquina.
+.cargo/config.toml
+**/*.rs.bk
+.vscode/
+.idea/
