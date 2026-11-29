@@ -46,11 +46,21 @@ impl App {
         if self.show_settings {
             self.settings_window(&ctx);
         }
+        if self.show_local {
+            self.local_window(&ctx);
+        }
+        if self.show_other {
+            self.other_window(&ctx);
+        }
         if self.show_usage && !self.show_settings {
             self.usage_window(&ctx);
         }
         if self.confirm_bypass {
             self.bypass_confirmation(&ctx);
+        }
+        // Por cima de tudo: a confirmação de apagar uma conversa.
+        if self.confirm_delete.is_some() {
+            self.delete_confirmation(&ctx);
         }
         // Por último, para já saber o retângulo que a interface deixou livre.
         #[cfg(windows)]
@@ -62,7 +72,9 @@ impl App {
         match action {
             sidebar::Action::New => self.new_conversation(),
             sidebar::Action::Open(id) => self.open_conversation(&id),
-            sidebar::Action::Delete(id) => self.delete_conversation(&id),
+            sidebar::Action::TogglePin(id) => self.toggle_pin(&id),
+            // Apagar só depois da janela de confirmação.
+            sidebar::Action::AskDelete(id) => self.confirm_delete = Some(id),
             sidebar::Action::PickFolder => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title("Escolha a pasta de trabalho")
@@ -239,6 +251,40 @@ impl App {
                         ));
                     });
                     col.add_space(6.0);
+                }
+
+                // Aviso de contexto: a conversa aberta está perto do limite do
+                // modelo. Fica enquanto for assim.
+                let mut start_new = false;
+                if let Some(warning) = self.context_warning() {
+                    let color = if warning.urgent() {
+                        theme::ERROR
+                    } else {
+                        theme::ACCENT
+                    };
+                    let text = warning.text();
+                    let tip = warning.explanation();
+                    col.horizontal_wrapped(|ui| {
+                        ui.add_space(14.0);
+                        let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        icons::warning(ui.painter(), rect.center(), color);
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(theme::label(text, 13.0, theme::TEXT_2))
+                                .wrap_mode(TextWrapMode::Wrap),
+                        )
+                        .on_hover_text(tip);
+                        if theme::text_button(ui, "Nova conversa", 13.0, theme::LINK)
+                            .on_hover_text("Começa do zero. Esta fica salva na lista ao lado.")
+                            .clicked()
+                        {
+                            start_new = true;
+                        }
+                    });
+                    col.add_space(6.0);
+                }
+                if start_new {
+                    self.new_conversation();
                 }
 
                 // Mensagens escritas enquanto o assistente trabalhava, na ordem em

@@ -108,10 +108,13 @@ impl Client {
         if let Some(effort) = &self.effort {
             body["output_config"] = json!({ "effort": effort });
         }
+        // A Anthropic recebe a chave em `x-api-key`; a Z.ai, no Bearer. Mandar
+        // as duas formas faz o mesmo cliente servir aos dois.
         let response = self
             .agent
             .post(&format!("{}/v1/messages", self.base_url))
             .set("Authorization", &format!("Bearer {}", self.api_key))
+            .set("x-api-key", &self.api_key)
             .set("anthropic-version", "2023-06-01")
             .set("Content-Type", "application/json")
             .set("Accept", "text/event-stream")
@@ -121,7 +124,12 @@ impl Client {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) => {
                 let text = r.into_string().unwrap_or_default();
-                return Err(format!("HTTP {code}: {}", describe_error(&text)));
+                let detail = describe_error(&text);
+                return Err(if is_key_problem(code, &detail) {
+                    key_refused(&detail)
+                } else {
+                    format!("HTTP {code}: {detail}")
+                });
             }
             Err(ureq::Error::Transport(t)) => {
                 return Err(format!("Não consegui conectar ao servidor: {t}"))
@@ -283,7 +291,7 @@ impl Client {
 
 /// O JSON da chamada chega em pedaços. Se veio incompleto, a ferramenta
 /// recebe um objeto vazio e avisa o modelo do problema.
-fn parse_tool_input(partial: &str) -> Value {
+pub(crate) fn parse_tool_input(partial: &str) -> Value {
     let trimmed = partial.trim();
     if trimmed.is_empty() {
         return json!({});
@@ -316,6 +324,57 @@ fn merge_usage(usage: &mut Usage, value: &Value) {
     if let Some(n) = value["cache_read_input_tokens"].as_u64() {
         usage.cache_read_tokens = usage.cache_read_tokens.max(n);
     }
+    if let Some(n) = value["cache_creation_input_tokens"].as_u64() {
+        usage.cache_creation_tokens = usage.cache_creation_tokens.max(n);
+    }
+}
+
+/// Se um erro do serviço diz que o problema é a chave. A maioria responde
+/// 401 ou 403; o Gemini responde 400 com "API key not valid".
+pub(crate) fn is_key_problem(code: u16, detail: &str) -> bool {
+    match code {
+        401 | 403 => true,
+        400 => {
+            let text = detail.to_lowercase();
+            // Sem "token" na lista: erros de tamanho também falam em tokens.
+            [
+                "key",
+                "chave",
+                "auth",
+                "credential",
+                "unauthorized",
+                "permission",
+            ]
+            .iter()
+            .any(|word| text.contains(word))
+        }
+        _ => false,
+    }
+}
+
+/// O aviso de chave recusada, com o que o serviço disse entre parênteses.
+pub(crate) fn key_refused(detail: &str) -> String {
+    let detail = detail.lines().next().unwrap_or("").trim();
+    let detail = clip_chars(detail, 200);
+    if detail.is_empty() {
+        "O serviço não aceitou esta chave. Confira se ela está inteira e se é do serviço \
+         deste endereço."
+            .to_string()
+    } else {
+        format!(
+            "O serviço não aceitou esta chave. Confira se ela está inteira e se é do serviço \
+             deste endereço. ({detail})"
+        )
+    }
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let cut: String = text.chars().take(max).collect();
+        format!("{cut}…")
+    }
 }
 
 pub(crate) fn describe_error(text: &str) -> String {
@@ -329,7 +388,10 @@ pub(crate) fn describe_error(text: &str) -> String {
             .pointer("/error/message")
             .and_then(Value::as_str)
             .map(String::from)
-            .or_else(|| value["message"].as_str().map(String::from));
+            // Servidores locais às vezes mandam só `{"error": "texto"}`.
+            .or_else(|| value["error"].as_str().map(String::from))
+            .or_else(|| value["message"].as_str().map(String::from))
+            .or_else(|| value["detail"].as_str().map(String::from));
         if let Some(message) = message {
             return if kind.is_empty() {
                 message
@@ -353,6 +415,19 @@ mod tests {
             "authentication_error: invalid api key"
         );
         assert_eq!(describe_error("<html>ruim</html>"), "<html>ruim</html>");
+        // Formatos de erro de servidores compatíveis com a API de chat.
+        assert_eq!(
+            describe_error(r#"{"error":{"message":"model 'x' not found","type":"api_error"}}"#),
+            "api_error: model 'x' not found"
+        );
+        assert_eq!(
+            describe_error(r#"{"error":"porta ocupada"}"#),
+            "porta ocupada"
+        );
+        assert_eq!(
+            describe_error(r#"{"detail":"prompt long demais"}"#),
+            "prompt long demais"
+        );
     }
 
     #[test]

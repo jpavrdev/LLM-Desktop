@@ -57,6 +57,15 @@ pub struct Usage {
     pub output_tokens: u64,
     #[serde(default)]
     pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+}
+
+impl Usage {
+    /// Tudo o que entrou e saiu: é o tamanho que a conversa tem para o modelo.
+    pub fn total(self) -> u64 {
+        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_creation_tokens
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +158,9 @@ pub struct Conversation {
     pub created_at: i64,
     pub updated_at: i64,
     pub messages: Vec<Turn>,
+    /// Se a conversa está fixada no topo da lista.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl Conversation {
@@ -160,6 +172,7 @@ impl Conversation {
             created_at: now,
             updated_at: now,
             messages: Vec::new(),
+            pinned: false,
         }
     }
 

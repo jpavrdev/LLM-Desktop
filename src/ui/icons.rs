@@ -106,6 +106,51 @@ pub fn cross(p: &Painter, c: Pos2, color: Color32) {
     );
 }
 
+/// Alfinete: conversa fixada no topo da lista.
+pub fn pin(p: &Painter, c: Pos2, color: Color32) {
+    // Cabeça
+    p.line_segment(
+        [pos2(c.x - 4.5, c.y - 5.0), pos2(c.x + 4.5, c.y - 5.0)],
+        pen(color),
+    );
+    p.line_segment(
+        [pos2(c.x - 2.5, c.y - 5.0), pos2(c.x - 2.5, c.y)],
+        pen(color),
+    );
+    p.line_segment(
+        [pos2(c.x + 2.5, c.y - 5.0), pos2(c.x + 2.5, c.y)],
+        pen(color),
+    );
+    p.line_segment([pos2(c.x - 2.5, c.y), pos2(c.x + 2.5, c.y)], pen(color));
+    // Agulha
+    p.line_segment([pos2(c.x, c.y), pos2(c.x, c.y + 5.5)], pen(color));
+}
+
+/// Triângulo com um ponto de exclamação: aviso.
+pub fn warning(p: &Painter, c: Pos2, color: Color32) {
+    let top = pos2(c.x, c.y - 7.0);
+    let left = pos2(c.x - 7.5, c.y + 5.5);
+    let right = pos2(c.x + 7.5, c.y + 5.5);
+    p.line_segment([left, top], pen(color));
+    p.line_segment([top, right], pen(color));
+    p.line_segment([right, left], pen(color));
+    p.line_segment([pos2(c.x, c.y - 2.5), pos2(c.x, c.y + 1.0)], pen(color));
+    p.circle_filled(pos2(c.x, c.y + 3.5), 0.9, color);
+}
+
+/// Notebook: marca de modelo que roda no próprio computador.
+pub fn laptop(p: &Painter, c: Pos2, color: Color32) {
+    let (l, r, t, b) = (c.x - 5.5, c.x + 5.5, c.y - 5.0, c.y + 1.5);
+    p.line_segment([pos2(l, b), pos2(l, t)], pen(color));
+    p.line_segment([pos2(l, t), pos2(r, t)], pen(color));
+    p.line_segment([pos2(r, t), pos2(r, b)], pen(color));
+    p.line_segment([pos2(r, b), pos2(l, b)], pen(color));
+    p.line_segment(
+        [pos2(c.x - 7.5, c.y + 4.5), pos2(c.x + 7.5, c.y + 4.5)],
+        pen(color),
+    );
+}
+
 /// Ponto em movimento: indica uma ferramenta em execução.
 pub fn pulse(p: &Painter, c: Pos2, color: Color32, time: f64) {
     let phase = (time * 1.6) % 1.0;

@@ -5,7 +5,9 @@ mod bottom_bar;
 mod browser;
 mod chat_view;
 mod icons;
+mod local_models;
 mod md;
+mod other_models;
 mod settings;
 mod shell;
 mod sidebar;
@@ -14,8 +16,11 @@ mod usage_view;
 
 use crate::agent::{self, Event, Request};
 use crate::api::Client;
-use crate::config::{self, Config};
+use crate::config::{self, Config, Source, ToolsMode};
+use crate::context;
 use crate::model::{self, Block, Conversation, Role, Turn};
+use crate::openai;
+use crate::providers;
 use crate::skills::{self, Skill};
 use crate::store::{ConversationMeta, Store};
 use crate::tools::{self, ToolContext};
@@ -85,7 +90,8 @@ pub struct App {
     pub queued: VecDeque<QueuedMessage>,
     /// Marca que a resposta terminou e a fila pode andar.
     pub send_queued: bool,
-    pub confirm_delete: Option<(String, Instant)>,
+    /// Conversa cuja exclusão está sendo confirmada na janela "Excluir conversa?".
+    pub confirm_delete: Option<String>,
 
     /// Se o campo de mensagem estava com o foco no quadro anterior; só então o
     /// Enter envia (senão ele seria do campo que tem o foco, como o endereço).
@@ -114,6 +120,44 @@ pub struct App {
     /// Marca que uma resposta terminou, para buscar o uso de novo.
     pub usage_dirty: bool,
     pub show_usage: bool,
+
+    /// Janela "Modelos locais" e o que ela mostra.
+    pub show_local: bool,
+    /// Endereço do servidor em edição na janela.
+    pub local_address: String,
+    /// Chave opcional para o servidor local.
+    pub local_key: String,
+    /// Nome e modelo digitados à mão, e se esse formulário está aberto.
+    pub local_name: String,
+    pub local_id: String,
+    pub local_manual: bool,
+    /// O que a última leitura do servidor achou: (endereço, modelos).
+    pub local_probe: Option<(String, openai::Probe)>,
+    pub local_rx: Option<Receiver<Result<(String, openai::Probe), String>>>,
+    pub local_probing: bool,
+    pub local_error: Option<String>,
+    /// Aviso curto de ação feita ("modelo adicionado").
+    pub local_notice: Option<String>,
+    pub local_downloads: Vec<local_models::Download>,
+
+    /// Janela "Outras IAs": serviços de IA usados com a chave do usuário.
+    pub show_other: bool,
+    /// Serviço escolhido: índice em `providers::PROVIDERS`, ou o tamanho dela
+    /// para "Outro".
+    pub other_choice: usize,
+    /// A chave do serviço, em edição na janela (e usada ao adicionar).
+    pub other_key: String,
+    pub other_show_key: bool,
+    /// Endereço e formato de API quando o serviço é "Outro".
+    pub other_address: String,
+    pub other_protocol: Source,
+    pub other_rx: Option<Receiver<Result<Vec<providers::Offered>, String>>>,
+    pub other_listing: bool,
+    pub other_found: Vec<providers::Offered>,
+    pub other_error: Option<String>,
+    pub other_notice: Option<String>,
+    pub other_manual: bool,
+    pub other_manual_model: String,
 }
 
 impl App {
@@ -126,7 +170,54 @@ impl App {
         let store = Store::new(&app_dir).ok();
         let conversations = store.as_ref().map(Store::list).unwrap_or_default();
         let cfg = Config::load();
-        let missing_key = !config::is_ready(&cfg);
+        let ready = config::is_ready(&cfg);
+        let has_local_models = !cfg.other_models.is_empty();
+        // Modo de teste: GLM_DESKTOP_PASTA=<pasta> usa outra pasta de trabalho,
+        // só nesta execução.
+        #[cfg(debug_assertions)]
+        let cfg = match std::env::var_os("GLM_DESKTOP_PASTA") {
+            Some(path) => Config {
+                workspace: Some(PathBuf::from(path)),
+                ..cfg
+            },
+            None => cfg,
+        };
+        // Modo de teste: GLM_DESKTOP_MODELO_LOCAL=<nome do modelo> põe um modelo
+        // local em uso, só nesta execução.
+        #[cfg(debug_assertions)]
+        let cfg = match std::env::var("GLM_DESKTOP_MODELO_LOCAL").ok() {
+            Some(name) => Config {
+                active_other: cfg
+                    .other_models
+                    .iter()
+                    .find(|model| model.model == name)
+                    .map(|model| model.id.clone()),
+                ..cfg
+            },
+            None => cfg,
+        };
+        // Modo de teste: GLM_DESKTOP_OUTRA_IA_ANTHROPIC=1 põe em uso um modelo "de
+        // outro serviço" que fala a API Messages pelo endereço e pela chave da
+        // Z.ai. É como exercitar o caminho do Claude sem ter a chave dele.
+        // Fica só na memória: não vai para o config.json.
+        #[cfg(debug_assertions)]
+        let cfg = if std::env::var_os("GLM_DESKTOP_OUTRA_IA_ANTHROPIC").is_some() {
+            let mut cfg = cfg;
+            cfg.other_models.push(crate::config::ExtraModel {
+                id: "teste".to_string(),
+                label: "Teste (API Messages)".to_string(),
+                base_url: cfg.base_url.clone(),
+                model: cfg.model.clone(),
+                api_key: cfg.api_key.clone(),
+                tools: ToolsMode::All,
+                context: cfg.context_window().unwrap_or(200_000) as u32,
+                source: Source::Anthropic,
+            });
+            cfg.active_other = Some("teste".to_string());
+            cfg
+        } else {
+            cfg
+        };
         // O WebView2 do navegador embutido precisa do COM em modo de apartamento
         // único nesta thread. Se já estiver inicializado, a chamada não faz nada.
         #[cfg(windows)]
@@ -159,18 +250,29 @@ impl App {
             always_allow: Arc::new(Mutex::new(HashSet::new())),
             live: Vec::new(),
             pending: Vec::new(),
-            banner: if missing_key {
+            banner: if ready {
+                None
+            } else if has_local_models {
+                // Já há modelos locais guardados; falta escolher um.
                 Some((
-                    "Antes de conversar, informe a chave da API da Z.ai nas configurações."
+                    "Antes de conversar, escolha um modelo em Modelo, na barra abaixo da caixa \
+                     de mensagem."
                         .to_string(),
                     true,
                 ))
             } else {
-                None
+                Some((
+                    "Antes de conversar, informe a chave da API de um serviço: da Z.ai, \
+                     aqui nas configurações, ou de outro, em Modelo, na barra de status."
+                        .to_string(),
+                    true,
+                ))
             },
             scroll_to_bottom: false,
             want_focus: true,
-            show_settings: missing_key,
+            // Sem nenhum modelo guardado, a chave da Z.ai é o caminho; com
+            // modelos locais, a escolha está na barra de status.
+            show_settings: !ready && !has_local_models,
             show_api_key: false,
             mode: agent::PermissionMode::Automatic,
             confirm_bypass: false,
@@ -197,6 +299,31 @@ impl App {
             last_usage_fetch: None,
             usage_dirty: false,
             show_usage: false,
+            show_local: false,
+            local_address: String::new(),
+            local_key: String::new(),
+            local_name: String::new(),
+            local_id: String::new(),
+            local_manual: false,
+            local_probe: None,
+            local_rx: None,
+            local_probing: false,
+            local_error: None,
+            local_notice: None,
+            local_downloads: Vec::new(),
+            show_other: false,
+            other_choice: 0,
+            other_key: String::new(),
+            other_show_key: false,
+            other_address: String::new(),
+            other_protocol: Source::OpenAi,
+            other_rx: None,
+            other_listing: false,
+            other_found: Vec::new(),
+            other_error: None,
+            other_notice: None,
+            other_manual: false,
+            other_manual_model: String::new(),
         };
         if let Some(id) = open_id {
             app.open_conversation(&id);
@@ -215,11 +342,147 @@ impl App {
             }),
             Ok("uso") => app.show_usage = true,
             Ok("navegador") => app.browser_open = true,
+            Ok("locais") => app.open_local_models(&cc.egui_ctx),
+            // Janela "Outras IAs" com dados de mentira, só para conferir o
+            // visual. Nada é salvo enquanto o usuário não mexer.
+            Ok("outras") => {
+                app.other_found = vec![
+                    providers::Offered {
+                        id: "gpt-5.4".to_string(),
+                        label: "GPT 5.4".to_string(),
+                    },
+                    providers::Offered {
+                        id: "gpt-5.4-mini".to_string(),
+                        label: "GPT 5.4 Mini".to_string(),
+                    },
+                    providers::Offered {
+                        id: "o3".to_string(),
+                        label: "O3".to_string(),
+                    },
+                ];
+                app.cfg.other_models.push(preview_remote_model());
+                app.other_choice = providers::PROVIDERS.len();
+                app.other_manual = true;
+                app.open_other_models();
+            }
+            // Lista de mentira, só para conferir o visual do menu da conversa
+            // ("conversas") e da confirmação de excluir ("excluir"). Nada é salvo.
+            Ok("conversas" | "excluir") => {
+                let which = std::env::var("GLM_DESKTOP_PREVIA").unwrap_or_default();
+                let mut list = vec![
+                    ConversationMeta {
+                        id: "previa-fixada".to_string(),
+                        title: "Currículo ATS Full Stack Developer".to_string(),
+                        updated_at: 300,
+                        pinned: true,
+                    },
+                    ConversationMeta {
+                        id: "previa-menu".to_string(),
+                        title: "Relatório de vendas do trimestre".to_string(),
+                        updated_at: 200,
+                        pinned: false,
+                    },
+                ];
+                list.extend(app.conversations.iter().cloned());
+                app.conversations = list;
+                if which == "excluir" {
+                    app.confirm_delete = Some("previa-fixada".to_string());
+                }
+            }
+            // Conversa com raciocínio, já aberto, para conferir o visual dele.
+            Ok("raciocinio") => {
+                let turn = |role: Role, content: Vec<Block>| Turn {
+                    role,
+                    content,
+                    attachments: Vec::new(),
+                    usage: None,
+                    thinking_ms: Some(8_400),
+                };
+                let mut conversation = Conversation::new();
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![Block::Text {
+                        text: "Preciso de um script que junte vários relatórios em Excel numa \
+                               planilha só. Como você faria?"
+                            .to_string(),
+                    }],
+                ));
+                conversation.messages.push(turn(
+                    Role::Assistant,
+                    vec![Block::Thinking {
+                        thinking: "O usuário quer combinar vários relatórios em Excel em uma \
+                                   planilha única. Vou pensar no caminho mais simples de manter.\n\n\
+                                   **O que precisa ficar definido**\n\n- Todas as abas têm o mesmo \
+                                   cabeçalho? Se não tiverem, o script precisa descobrir.\n- Onde \
+                                   estão os arquivos: numa pasta só, ou em subpastas?\n\n\
+                                   1. Listar os arquivos `.xlsx` da pasta.\n\
+                                   2. Ler cada um com o `pandas`.\n\
+                                   3. Empilhar as tabelas e gravar o resultado.\n\n\
+                                   Se os cabeçalhos forem iguais, o script fica em torno de vinte \
+                                   linhas. Vale conferir se o Python e o pandas estão instalados \
+                                   antes de propor a execução."
+                            .to_string(),
+                        signature: None,
+                    }],
+                ));
+                conversation.messages.push(turn(
+                    Role::Assistant,
+                    vec![Block::Text {
+                        text: "Dá para resolver com um script curto em Python. Ele lê todos os \
+                               `.xlsx` da pasta, empilha as tabelas e grava ` consolidado.xlsx`."
+                            .to_string(),
+                    }],
+                ));
+                conversation.refresh_title();
+                app.current = Some(conversation);
+            }
+            // Conversa já perto do limite do modelo, sem gastar tokens de
+            // verdade: "contexto" deixa 7% de janela, "contexto-urgente" deixa 3%.
+            Ok("contexto" | "contexto-urgente") => {
+                let left =
+                    if std::env::var("GLM_DESKTOP_PREVIA").as_deref() == Ok("contexto-urgente") {
+                        3
+                    } else {
+                        7
+                    };
+                let window = app.context_window().unwrap_or(1_000_000);
+                let mut conversation = Conversation::new();
+                conversation.messages.push(Turn {
+                    role: Role::User,
+                    content: vec![Block::Text {
+                        text: "Vamos continuar de onde paramos?".to_string(),
+                    }],
+                    attachments: Vec::new(),
+                    usage: None,
+                    thinking_ms: None,
+                });
+                conversation.messages.push(Turn {
+                    role: Role::Assistant,
+                    content: vec![Block::Text {
+                        text: "Claro. Já revisamos os três primeiros capítulos e anotei os \
+                               comentários de cada um."
+                            .to_string(),
+                    }],
+                    attachments: Vec::new(),
+                    usage: Some(model::Usage {
+                        input_tokens: window * (100 - left) / 100 - 40,
+                        output_tokens: 40,
+                        ..Default::default()
+                    }),
+                    thinking_ms: None,
+                });
+                conversation.refresh_title();
+                app.current = Some(conversation);
+            }
             Ok("modelo" | "nivel" | "modo" | "ignorar") => {
                 let which = std::env::var("GLM_DESKTOP_PREVIA").unwrap_or_default();
                 if which == "ignorar" {
                     app.confirm_bypass = true;
                 } else {
+                    if which == "modelo" {
+                        // Um modelo de outro serviço, para ver a seção dele.
+                        app.cfg.other_models.push(preview_remote_model());
+                    }
                     app.preview_menu = Some(which);
                 }
             }
@@ -280,6 +543,29 @@ impl App {
         self.refresh_list();
     }
 
+    /// Fixa ou desfaz a fixação de uma conversa. As fixadas ficam no topo da
+    /// lista, sem contar como atividade recente.
+    pub fn toggle_pin(&mut self, id: &str) {
+        let mut pinned = false;
+        if let Some(store) = &self.store {
+            let was = store
+                .load(id)
+                .map(|conversation| conversation.pinned)
+                .unwrap_or(false);
+            pinned = store.set_pinned(id, !was);
+        }
+        if pinned {
+            if let Some(current) = &mut self.current {
+                if current.id == id {
+                    // A conversa aberta precisa saber, para não desfazer a
+                    // fixação na próxima vez que for salva.
+                    current.pinned = !current.pinned;
+                }
+            }
+        }
+        self.refresh_list();
+    }
+
     pub fn refresh_list(&mut self) {
         self.conversations = self.store.as_ref().map(Store::list).unwrap_or_default();
     }
@@ -298,18 +584,68 @@ impl App {
             return;
         };
         let (tx, rx): (Sender<Event>, Receiver<Event>) = std::sync::mpsc::channel();
-        let system = agent::system_prompt(
-            self.cfg.workspace.as_deref(),
-            &skills::index_prompt(&self.skills),
-            self.mode,
-        );
-        let client = Client::new(
-            &self.cfg.base_url,
-            &self.cfg.api_key,
-            &self.cfg.model,
-            self.cfg.max_tokens,
-        )
-        .with_effort(self.cfg.effort());
+        let skills_index = skills::index_prompt(&self.skills);
+        let workspace = self.cfg.workspace.as_deref();
+        // O modelo em uso decide com quem o agente fala e por qual formato de
+        // API: a Z.ai, um servidor local ou outro serviço de IA com a chave do
+        // usuário. Modelos locais recebem o prompt em versão curta, porque têm
+        // pouco contexto; só com as de arquivos, ficam fora do prompt o
+        // navegador e as skills.
+        let (client, system, tool_defs) = match self.cfg.other_model() {
+            Some(model) => {
+                let max_tokens = self.cfg.max_tokens;
+                let backend = match model.source {
+                    // Claude e compatíveis: a mesma API Messages da Z.ai, mas
+                    // sem o nível de raciocínio, que é um recurso da Z.ai.
+                    Source::Anthropic => agent::Backend::Claude(Client::new(
+                        &model.base_url,
+                        &model.api_key,
+                        &model.model,
+                        max_tokens,
+                    )),
+                    Source::OpenAi => agent::Backend::OpenAi(openai::Client::new(
+                        &model.base_url,
+                        &model.api_key,
+                        &model.model,
+                        max_tokens,
+                    )),
+                    Source::Local => agent::Backend::OpenAi(
+                        openai::Client::new(
+                            &model.base_url,
+                            &model.api_key,
+                            &model.model,
+                            max_tokens,
+                        )
+                        .local(model.context),
+                    ),
+                };
+                let system = match (model.source.is_local(), model.tools) {
+                    (_, ToolsMode::None) => agent::chat_prompt(),
+                    (false, _) => agent::system_prompt(workspace, &skills_index, self.mode),
+                    (true, ToolsMode::Files) => {
+                        agent::compact_prompt(workspace, "", self.mode, false)
+                    }
+                    (true, ToolsMode::All) => {
+                        agent::compact_prompt(workspace, &skills_index, self.mode, true)
+                    }
+                };
+                (backend, system, tools::definitions_for(model.tools))
+            }
+            None => {
+                let client = Client::new(
+                    &self.cfg.base_url,
+                    &self.cfg.api_key,
+                    &self.cfg.model,
+                    self.cfg.max_tokens,
+                )
+                .with_effort(self.cfg.effort());
+                (
+                    agent::Backend::Claude(client),
+                    agent::system_prompt(workspace, &skills_index, self.mode),
+                    tools::definitions(),
+                )
+            }
+        };
         let tool_ctx = ToolContext {
             workspace: self.cfg.workspace.clone().unwrap_or_default(),
             skills: self.skills.clone(),
@@ -321,7 +657,7 @@ impl App {
             engine: self.engine.clone(),
             client,
             system,
-            tool_defs: tools::definitions(),
+            tool_defs,
             tool_ctx,
             history: current.messages.clone(),
             always_allow: self.always_allow.clone(),
@@ -497,7 +833,19 @@ impl App {
                 // Depois de um erro não manda o que estava na fila: o usuário
                 // decide se quer tentar de novo.
                 self.send_queued = false;
-                self.banner = Some((message, true));
+                // Quando o erro é de tamanho, diz o que fazer, sem esconder o
+                // que o servidor informou.
+                self.banner = Some((
+                    if context::says_overflow(&message) {
+                        format!(
+                            "Esta conversa passou do tamanho que o modelo aceita. Comece uma \
+                             conversa nova e leve um resumo. ({message})"
+                        )
+                    } else {
+                        message
+                    },
+                    true,
+                ));
             }
         }
     }
@@ -541,6 +889,22 @@ impl App {
         self.send_queued = !cancelled;
     }
 
+    /// Janela de contexto do modelo em uso, em tokens, quando se sabe.
+    pub fn context_window(&self) -> Option<u64> {
+        match self.cfg.other_model() {
+            // Modelos locais: o limite que o aplicativo pede ao servidor.
+            Some(local) => Some(u64::from(local.context)),
+            None => self.cfg.context_window(),
+        }
+    }
+
+    /// Aviso de contexto da conversa aberta: aparece quando já faltam 15% ou
+    /// menos da janela do modelo em uso. `None` enquanto há folga, ou enquanto
+    /// não se sabe o tamanho da janela ou da conversa.
+    pub fn context_warning(&self) -> Option<context::Warning> {
+        context::warning(self.context_window()?, &self.current.as_ref()?.messages)
+    }
+
     /// Manda a próxima mensagem da fila, se houver.
     fn send_next_queued(&mut self, ctx: &egui::Context) {
         if self.busy {
@@ -554,8 +918,9 @@ impl App {
     }
 
     /// Busca o uso do plano em outra thread; o resultado chega por `usage_rx`.
+    /// O plano é da Z.ai, então só existe com a chave dela configurada.
     pub fn refresh_usage(&mut self, ctx: &egui::Context) {
-        if !config::is_ready(&self.cfg) || self.usage_in_flight.load(Ordering::Relaxed) {
+        if !self.cfg.cloud_ready() || self.usage_in_flight.load(Ordering::Relaxed) {
             return;
         }
         self.usage_in_flight.store(true, Ordering::Relaxed);
@@ -589,7 +954,7 @@ impl App {
                 ctx.request_repaint();
             }
         }
-        if self.usage_in_flight.load(Ordering::Relaxed) || !config::is_ready(&self.cfg) {
+        if self.usage_in_flight.load(Ordering::Relaxed) || !self.cfg.cloud_ready() {
             return;
         }
         let elapsed = self
@@ -640,6 +1005,22 @@ impl App {
     }
 }
 
+/// Modo de teste: um modelo de outro serviço de mentira, para conferir como
+/// ele aparece na janela "Outras IAs" e no menu Modelo.
+#[cfg(debug_assertions)]
+fn preview_remote_model() -> crate::config::ExtraModel {
+    crate::config::ExtraModel {
+        id: "previa5".to_string(),
+        label: "Claude Opus 4.6".to_string(),
+        base_url: "https://api.anthropic.com".to_string(),
+        model: "claude-opus-4-6".to_string(),
+        api_key: String::new(),
+        tools: ToolsMode::All,
+        context: 200_000,
+        source: Source::Anthropic,
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
@@ -649,6 +1030,8 @@ impl eframe::App for App {
         }
         self.collect_dropped(ctx);
         self.tick_usage(ctx);
+        self.tick_local(ctx);
+        self.tick_other(ctx);
         // O navegador embutido só trabalha nesta thread.
         #[cfg(windows)]
         self.tick_browser(ctx);
@@ -673,5 +1056,80 @@ impl eframe::App for App {
                 browser::focus_window(self.window, !clicked);
             }
         }
+    }
+}
+
+/// Ajuda para os testes da interface: roda um quadro da tela com eventos de
+/// ponteiro, para conferir hover e clique sem precisar do mouse de verdade.
+#[cfg(test)]
+pub(crate) mod test_ui {
+    /// Roda um quadro com os eventos dados e devolve o que `draw` devolver.
+    pub fn pass<R>(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        draw: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        let mut result = None;
+        let mut draw = Some(draw);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                if let Some(draw) = draw.take() {
+                    result = Some(draw(ui));
+                }
+            },
+        );
+        // Ninguém pinta este quadro; as texturas das fontes ficam sem aplicar.
+        output.textures_delta.clear();
+        result.expect("o quadro roda")
+    }
+
+    /// Move o ponteiro para `pos`.
+    pub fn move_to(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(pos)]
+    }
+
+    /// Os eventos de um clique em `pos`: mover, pressionar e soltar.
+    pub fn tap(pos: egui::Pos2) -> Vec<egui::Event> {
+        let mut events = move_to(pos);
+        events.extend(press(pos));
+        events.extend(release(pos));
+        events
+    }
+
+    /// Pressiona o botão principal em `pos`.
+    pub fn press(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    /// Solta o botão principal em `pos`.
+    pub fn release(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    /// Clica em `pos`, num quadro só, e devolve a resposta de `draw` nesse
+    /// quadro.
+    pub fn click<R>(ctx: &egui::Context, pos: egui::Pos2, draw: impl Fn(&mut egui::Ui) -> R) -> R {
+        let mut events = move_to(pos);
+        events.extend(press(pos));
+        events.extend(release(pos));
+        pass(ctx, events, draw)
     }
 }

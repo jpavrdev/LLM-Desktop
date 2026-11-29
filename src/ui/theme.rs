@@ -61,6 +61,8 @@ pub fn secondary_button(text: impl Into<egui::WidgetText>) -> egui::Button<'stat
 pub enum ButtonStyle {
     Primary,
     Secondary,
+    /// Vermelho, para a ação que não tem volta.
+    Danger,
 }
 
 impl ButtonStyle {
@@ -73,8 +75,52 @@ impl ButtonStyle {
                 (Color32::from_rgb(70, 70, 66), Color32::WHITE),
             ],
             ButtonStyle::Secondary => [(SECONDARY, TEXT), (BORDER, TEXT), (BORDER_DARK, TEXT)],
+            ButtonStyle::Danger => [
+                (ERROR, Color32::WHITE),
+                (Color32::from_rgb(160, 46, 38), Color32::WHITE),
+                (Color32::from_rgb(138, 40, 33), Color32::WHITE),
+            ],
         }
     }
+}
+
+/// Botão vermelho de ação que não tem volta. Adicione com [`add_button`].
+pub fn danger_button(text: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(text)
+        .stroke(Stroke::NONE)
+        .corner_radius(egui::CornerRadius::same(10))
+        .min_size(egui::vec2(0.0, 34.0))
+}
+
+/// Uma linha de menu: texto à esquerda, atalho à direita, fundo sob o ponteiro.
+pub fn menu_entry(ui: &mut Ui, text: &str, color: Color32, shortcut: &str) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let fill = if response.is_pointer_button_down_on() {
+        ACTIVE
+    } else if response.hovered() {
+        HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    if !shortcut.is_empty() {
+        ui.painter().text(
+            egui::pos2(rect.right() - 12.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            egui::FontId::proportional(13.0),
+            FAINT,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Adiciona um botão que responde ao mouse: muda de cor quando o ponteiro passa
@@ -117,6 +163,33 @@ pub fn icon_button(ui: &mut Ui, icon: impl Fn(&egui::Painter, egui::Pos2)) -> eg
     };
     ui.painter().rect_filled(rect, 8.0, fill);
     icon(ui.painter(), rect.center());
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Botão só de texto. Parado não tem fundo; sob o ponteiro ganha fundo claro, e
+/// mais escuro quando pressionado. O clique vale na área toda.
+///
+/// (`Button::frame(false)` não pinta nada em nenhum estado, então um botão
+/// assim feito não responde ao mouse.)
+pub fn text_button(ui: &mut Ui, text: &str, size: f32, color: Color32) -> egui::Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_string(), egui::FontId::proportional(size), color);
+    let (rect, response) =
+        ui.allocate_exact_size(galley.size() + egui::vec2(20.0, 8.0), egui::Sense::click());
+    let fill = if response.is_pointer_button_down_on() {
+        ACTIVE
+    } else if response.hovered() {
+        HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().galley(
+        egui::pos2(rect.left() + 10.0, rect.top() + 4.0),
+        galley,
+        color,
+    );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -209,6 +282,29 @@ fn fonts() -> FontDefinitions {
             .insert(0, "consolas".to_string());
     }
     fonts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_ui;
+    use egui::pos2;
+
+    #[test]
+    fn a_text_button_hovers_and_clicks_on_its_text() {
+        let ctx = egui::Context::default();
+        let draw = |ui: &mut Ui| text_button(ui, "Atualizar", 13.0, LINK);
+        let button = test_ui::pass(&ctx, Vec::new(), draw);
+        // Bem no meio do texto, e um pouco fora do botão.
+        let on_text = pos2(button.rect.center().x, button.rect.center().y);
+        let outside = pos2(button.rect.right() + 6.0, button.rect.center().y);
+        assert!(
+            test_ui::pass(&ctx, test_ui::move_to(on_text), draw).hovered(),
+            "o texto faz parte do botão"
+        );
+        assert!(!test_ui::pass(&ctx, test_ui::move_to(outside), draw).hovered());
+        assert!(test_ui::click(&ctx, on_text, draw).clicked());
+    }
 }
 
 fn visuals() -> egui::Visuals {

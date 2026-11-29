@@ -3,6 +3,7 @@
 //! Tudo acontece dentro da pasta de trabalho escolhida pelo usuário. Escritas e
 //! comandos só rodam depois de aprovados (ver `needs_approval`).
 
+use crate::config::ToolsMode;
 use crate::skills::Skill;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -143,8 +144,29 @@ pub fn needs_approval(name: &str) -> bool {
     )
 }
 
+/// Todas as ferramentas, para o modelo da Z.ai.
 pub fn definitions() -> Vec<Value> {
-    let mut tools = vec![
+    definitions_for(ToolsMode::All)
+}
+
+/// As ferramentas que um modelo recebe, conforme o quanto ele acompanha. As
+/// do navegador e a das skills só entram em [`ToolsMode::All`]; os modelos
+/// pequenos se perdem com elas.
+pub fn definitions_for(mode: ToolsMode) -> Vec<Value> {
+    match mode {
+        ToolsMode::None => Vec::new(),
+        ToolsMode::Files => core_definitions(),
+        ToolsMode::All => {
+            let mut tools = core_definitions();
+            tools.push(skill_definition());
+            tools.extend(browser_definitions());
+            tools
+        }
+    }
+}
+
+fn core_definitions() -> Vec<Value> {
+    vec![
         tool(
             "list_dir",
             "Lista o conteúdo de uma pasta (subpastas primeiro). Use para conhecer a estrutura antes de ler ou criar arquivos.",
@@ -206,17 +228,6 @@ pub fn definitions() -> Vec<Value> {
             }),
         ),
         tool(
-            "load_skill",
-            "Carrega as instruções completas de uma skill pelo nome. Chame quando a tarefa combinar com uma das skills listadas.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "skill": {"type": "string", "description": "Nome da skill, igual ao da lista."}
-                },
-                "required": ["skill"]
-            }),
-        ),
-        tool(
             "ask_user",
             "Faz uma pergunta ao usuário e espera a resposta. Use quando faltar uma informação que só ele pode dar.",
             json!({
@@ -227,15 +238,30 @@ pub fn definitions() -> Vec<Value> {
                 "required": ["question"]
             }),
         ),
-    ];
-    #[cfg(windows)]
-    tools.extend(browser_definitions());
-    tools
+    ]
 }
 
-/// Ferramentas do navegador embutido (WebView2, só no Windows).
-#[cfg(windows)]
+/// Carregar uma skill. Só no modo completo: depende da lista de skills no
+/// prompt.
+fn skill_definition() -> Value {
+    tool(
+        "load_skill",
+        "Carrega as instruções completas de uma skill pelo nome. Chame quando a tarefa combinar com uma das skills listadas.",
+        json!({
+            "type": "object",
+            "properties": {
+                "skill": {"type": "string", "description": "Nome da skill, igual ao da lista."}
+            },
+            "required": ["skill"]
+        }),
+    )
+}
+
+/// Ferramentas do navegador embutido (WebView2). Só existem no Windows.
 fn browser_definitions() -> Vec<Value> {
+    #[cfg(not(windows))]
+    return Vec::new();
+    #[cfg(windows)]
     vec![
         tool(
             "browser_open",
@@ -790,6 +816,36 @@ mod tests {
     #[test]
     fn refuses_missing_passage() {
         assert!(apply_edit("abc", "zzz", "z", true).is_err());
+    }
+
+    #[test]
+    fn each_tool_mode_gets_its_own_set() {
+        let names = |tools: Vec<Value>| -> Vec<String> {
+            tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap_or("").to_string())
+                .collect()
+        };
+        assert!(definitions_for(ToolsMode::None).is_empty());
+        // Arquivos: sem navegador e sem skills.
+        assert_eq!(
+            names(definitions_for(ToolsMode::Files)),
+            [
+                "list_dir",
+                "read_file",
+                "write_file",
+                "edit_file",
+                "run_command",
+                "ask_user"
+            ]
+        );
+        let all = names(definitions_for(ToolsMode::All));
+        assert!(all.contains(&"load_skill".to_string()));
+        assert_eq!(all, names(definitions()));
+        if cfg!(windows) {
+            assert!(all.contains(&"browser_open".to_string()));
+            assert_eq!(all.len(), 12);
+        }
     }
 
     #[test]

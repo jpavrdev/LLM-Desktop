@@ -78,16 +78,7 @@ impl App {
                             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                                 if fetching {
                                     ui.spinner();
-                                } else if ui
-                                    .add(
-                                        egui::Button::new(theme::label(
-                                            "Atualizar",
-                                            13.0,
-                                            theme::LINK,
-                                        ))
-                                        .frame(false),
-                                    )
-                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                } else if theme::text_button(ui, "Atualizar", 13.0, theme::LINK)
                                     .clicked()
                                 {
                                     retry = true;

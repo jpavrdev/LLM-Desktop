@@ -5,6 +5,7 @@ use crate::model::{Block, Role, Turn, Usage};
 use crate::tools;
 use egui::{
     pos2, vec2, Align, Align2, Color32, Layout, Margin, Rect, Sense, Stroke, TextWrapMode, Ui,
+    UiBuilder,
 };
 use serde_json::Value;
 
@@ -76,7 +77,9 @@ pub fn items_from_history(messages: &[Turn]) -> Vec<Item> {
                     text: turn.text(),
                     thinking: turn.thinking(),
                     usage: turn.usage,
-                    thinking_ms: None,
+                    // Depois de recarregar, a linha continua dizendo quanto
+                    // o modelo pensou.
+                    thinking_ms: turn.thinking_ms,
                 });
                 for (id, name, input) in turn.tool_calls() {
                     // Perguntas ao usuário aparecem como pergunta e resposta, não como ferramenta.
@@ -283,7 +286,7 @@ fn activity_block(ui: &mut Ui, items: &[Item], index: &mut usize) {
                         position == last,
                         |ui| {
                             ui.add_space(2.0);
-                            framed_text(ui, thinking, "raciocinio", start + position, false);
+                            prose(ui, thinking, start + position);
                             ui.add_space(4.0);
                         },
                     ),
@@ -388,7 +391,7 @@ fn activity_row(
     let open = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(id))
-        .unwrap_or(open_by_default);
+        .unwrap_or(open_by_default || preview_open());
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(
@@ -449,6 +452,18 @@ fn activity_row(
     }
 }
 
+/// Modo de teste (GLM_DESKTOP_PREVIA=raciocinio): as linhas de raciocínio
+/// vêm abertas, para dar para conferir o visual delas.
+#[cfg(debug_assertions)]
+fn preview_open() -> bool {
+    std::env::var("GLM_DESKTOP_PREVIA").as_deref() == Ok("raciocinio")
+}
+
+#[cfg(not(debug_assertions))]
+fn preview_open() -> bool {
+    false
+}
+
 /// Texto monoespaçado em fundo claro, com rolagem própria quando é longo.
 fn framed_text(ui: &mut Ui, text: &str, salt: &str, id: usize, is_error: bool) {
     ui.horizontal(|ui| {
@@ -477,6 +492,31 @@ fn framed_text(ui: &mut Ui, text: &str, salt: &str, id: usize, is_error: bool) {
             ui.label(theme::label("erro", 12.0, theme::ERROR));
         }
     });
+}
+
+/// Texto do raciocínio em letra normal, sem caixa: só uma régua fina à
+/// esquerda e o texto um pouco menor e mais claro do que a resposta.
+fn prose(ui: &mut Ui, text: &str, id: usize) {
+    let top = ui.cursor().top();
+    let left = ui.max_rect().left() + 30.0;
+    let mut column = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("raciocinio", id))
+            .max_rect(Rect::from_min_max(
+                pos2(left, top),
+                pos2(ui.max_rect().right() - 14.0, ui.max_rect().bottom()),
+            ))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    // Os identificadores começam longe dos das mensagens, para não colidirem.
+    md::show_quiet(&mut column, text, 1_000_000 + id, 14.5, theme::TEXT_2);
+    let used = column.min_rect();
+    let bar = Rect::from_min_max(
+        pos2(left - 10.0, used.top() + 4.0),
+        pos2(left - 8.0, used.bottom() - 6.0),
+    );
+    ui.painter().rect_filled(bar, 1.0, theme::BORDER_DARK);
+    ui.allocate_rect(used, Sense::hover());
 }
 
 fn user_bubble(ui: &mut Ui, text: &str, attachments: &[String]) {
@@ -638,14 +678,7 @@ pub fn render_pending(ui: &mut Ui, pending: &[Pending]) -> Vec<PendingAction> {
                             {
                                 actions.push(PendingAction::Always(id.clone()));
                             }
-                            if ui
-                                .add(
-                                    egui::Button::new(theme::label("Negar", 14.0, theme::TEXT_2))
-                                        .frame(false),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
+                            if theme::text_button(ui, "Negar", 14.0, theme::TEXT_2).clicked() {
                                 actions.push(PendingAction::Deny(id.clone()));
                             }
                         });

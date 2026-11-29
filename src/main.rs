@@ -1,8 +1,12 @@
-//! GLM Desktop: aplicativo para conversar e trabalhar com o GLM (Z.ai) em
-//! arquivos locais.
+//! GLM Desktop: aplicativo para conversar e trabalhar com modelos de IA (os
+//! GLM da Z.ai, modelos locais e outros serviços) em arquivos locais.
 //!
 //! - `agent`: o loop que chama o modelo e executa ferramentas
-//! - `api`: cliente da API com streaming
+//! - `api`: cliente da API Messages (Z.ai, Claude) com streaming
+//! - `openai`: cliente da API de chat da OpenAI (servidores locais e serviços)
+//! - `ollama`: API própria do Ollama
+//! - `providers`: outros serviços de IA e as listas de modelos deles
+//! - `context`: aviso de quando a conversa está perto do limite do modelo
 //! - `tools`: ferramentas de arquivos e comandos
 //! - `skills`: instruções especializadas no formato do Claude (SKILL.md)
 //! - `ui`: a janela
@@ -13,8 +17,12 @@ mod agent;
 mod api;
 mod browser;
 mod config;
+mod context;
 mod extract;
 mod model;
+mod ollama;
+mod openai;
+mod providers;
 mod skills;
 mod sse;
 mod store;

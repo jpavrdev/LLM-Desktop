@@ -16,6 +16,8 @@ impl App {
         let mut open = self.show_settings;
         let mut save = false;
         let mut cancel = false;
+        // "Modelos locais…" fecha esta janela e abre a outra.
+        let mut to_local = false;
 
         egui::Window::new(theme::strong("Configurações", 16.0, theme::TEXT))
             .id(egui::Id::unique("janela-configuracoes"))
@@ -129,6 +131,98 @@ impl App {
                 });
                 ui.add_space(8.0);
 
+                // Limite de contexto do modelo: é com ele que o aplicativo avisa
+                // quando a conversa está acabando.
+                ui.label(theme::strong("Contexto do modelo", 14.0, theme::TEXT));
+                let known = config::known_context_window(&self.draft.model);
+                ui.horizontal(|ui| {
+                    let mut value = self
+                        .draft
+                        .context_window
+                        .or(known)
+                        .unwrap_or(200_000)
+                        .clamp(1_000, 100_000_000) as u32;
+                    let response = ui
+                        .add(
+                            egui::DragValue::new(&mut value)
+                                .range(1_000..=100_000_000)
+                                .speed(2_000.0)
+                                .custom_formatter(|number, _| {
+                                    crate::usage::thousands(number as u64)
+                                })
+                                .custom_parser(|text| {
+                                    let digits: String =
+                                        text.chars().filter(char::is_ascii_digit).collect();
+                                    digits.parse::<f64>().ok()
+                                }),
+                        )
+                        .on_hover_text("Quantos tokens o modelo lê de cada vez");
+                    if response.changed() {
+                        self.draft.context_window = Some(u64::from(value));
+                    }
+                    if self.draft.context_window.is_some()
+                        && theme::text_button(ui, "Usar o padrão", 13.0, theme::LINK).clicked()
+                    {
+                        self.draft.context_window = None;
+                    }
+                });
+                ui.label(theme::label(
+                    match (self.draft.context_window, known) {
+                        (Some(_), Some(known)) => format!(
+                            "Você definiu este limite. O padrão deste modelo é {} tokens.",
+                            crate::usage::thousands(known)
+                        ),
+                        (Some(_), None) => "Você definiu este limite.".to_string(),
+                        (None, Some(_)) => {
+                            "É o quanto o modelo lê de cada vez. Faltando 15%, o aplicativo avisa."
+                                .to_string()
+                        }
+                        (None, None) => {
+                            "Não sei o limite deste modelo. Informe, para o aplicativo \
+                                         avisar quando o contexto da conversa estiver acabando."
+                                .to_string()
+                        }
+                    },
+                    13.0,
+                    theme::MUTED,
+                ));
+                ui.add_space(8.0);
+
+                // Modelos que rodam no próprio computador ficam em janela própria.
+                ui.horizontal(|ui| {
+                    ui.label(theme::strong("Modelos locais", 14.0, theme::TEXT));
+                    let count = self.draft.other_models.len();
+                    ui.label(theme::label(
+                        match count {
+                            0 => "nenhum".to_string(),
+                            1 => "1 adicionado".to_string(),
+                            n => format!("{n} adicionados"),
+                        },
+                        13.0,
+                        theme::MUTED,
+                    ));
+                    if theme::add_button(
+                        ui,
+                        theme::ButtonStyle::Secondary,
+                        theme::secondary_button(theme::label("Gerenciar…", 13.0, theme::TEXT))
+                            .min_size(egui::vec2(0.0, 30.0)),
+                        true,
+                    )
+                    .on_hover_text("Abre a janela de modelos locais (Ollama, LM Studio…)")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    {
+                        to_local = true;
+                    }
+                });
+                ui.label(theme::label(
+                    "Rodam no seu computador, por um servidor como o Ollama, e não usam o plano \
+                     da Z.ai.",
+                    13.0,
+                    theme::MUTED,
+                ));
+                ui.add_space(8.0);
+
                 ui.label(theme::strong(
                     "Limite de tamanho da resposta",
                     14.0,
@@ -174,13 +268,7 @@ impl App {
                         }
                     }
                     if self.draft.workspace.is_some()
-                        && ui
-                            .add(
-                                egui::Button::new(theme::label("Remover", 13.0, theme::TEXT_2))
-                                    .frame(false),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
+                        && theme::text_button(ui, "Remover", 13.0, theme::TEXT_2).clicked()
                     {
                         self.draft.workspace = None;
                     }
@@ -232,7 +320,10 @@ impl App {
                 ),
             });
         } else {
-            self.show_settings = open && !cancel;
+            self.show_settings = open && !cancel && !to_local;
+        }
+        if to_local {
+            self.open_local_models(ctx);
         }
     }
 }

@@ -21,7 +21,7 @@ enum Flow {
 }
 
 /// Formatos de texto em vigor no ponto atual do documento.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Inline {
     bold: bool,
     italic: bool,
@@ -29,6 +29,24 @@ struct Inline {
     /// 0 fora de título; de 1 a 6 dentro de um título desse nível.
     heading: u8,
     link: Option<String>,
+    /// Tamanho e cor do texto comum. Muda no raciocínio, que vem mais
+    /// discreto do que a resposta.
+    size: f32,
+    color: egui::Color32,
+}
+
+impl Default for Inline {
+    fn default() -> Self {
+        Inline {
+            bold: false,
+            italic: false,
+            strike: false,
+            heading: 0,
+            link: None,
+            size: theme::BODY,
+            color: theme::TEXT,
+        }
+    }
 }
 
 /// Numerador de identificadores de widgets. Começa em um valor próprio de cada
@@ -45,32 +63,53 @@ impl Ids {
 
 /// Mostra um texto em Markdown. `base` deve ser diferente para cada mensagem na tela.
 pub fn show(ui: &mut Ui, markdown: &str, base: usize) {
+    show_as(ui, markdown, base, Inline::default());
+}
+
+/// Mostra um texto em Markdown num tom mais discreto: menor e em cinza, como
+/// o raciocínio do modelo quando o usuário o abre.
+pub fn show_quiet(ui: &mut Ui, markdown: &str, base: usize, size: f32, color: egui::Color32) {
+    show_as(
+        ui,
+        markdown,
+        base,
+        Inline {
+            size,
+            color,
+            ..Inline::default()
+        },
+    );
+}
+
+fn show_as(ui: &mut Ui, markdown: &str, base: usize, inline: Inline) {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut parser = Parser::new_ext(markdown, options);
-    let mut inline = Inline::default();
+    let mut inline = inline;
     let mut ids = Ids(((base as u64) << 32) | 1);
     blocks(ui, &mut parser, &mut inline, &mut ids, None);
 }
 
 fn format(inline: &Inline, code: bool) -> TextFormat {
+    // No tom discreto, os títulos acompanham a proporção do corpo.
+    let scale = inline.size / theme::BODY;
     let (size, weight) = match inline.heading {
-        1 => (24.0, 650.0),
-        2 => (20.0, 650.0),
-        3 => (17.0, 650.0),
-        4..=6 => (16.0, 650.0),
-        _ => (theme::BODY, theme::WEIGHT),
+        1 => (24.0 * scale, 650.0),
+        2 => (20.0 * scale, 650.0),
+        3 => (17.0 * scale, 650.0),
+        4..=6 => (16.0 * scale, 650.0),
+        _ => (inline.size, theme::WEIGHT),
     };
     let mut f = TextFormat {
         font_id: egui::FontId::proportional(size),
-        color: theme::TEXT,
+        color: inline.color,
         line_height: Some(size * 1.55),
         coords: VariationCoords::new([(b"wght", if inline.bold { weight + 80.0 } else { weight })]),
         ..Default::default()
     };
     f.italics = inline.italic;
     if inline.strike {
-        f.strikethrough = Stroke::new(1.0, theme::TEXT);
+        f.strikethrough = Stroke::new(1.0, inline.color);
     }
     if code {
         f.font_id = egui::FontId::monospace(size * 0.86);
@@ -109,12 +148,8 @@ fn flush(ui: &mut Ui, job: &mut LayoutJob, links: &mut Vec<(String, String)>) {
             } else {
                 clip(text, 40)
             };
-            let button = egui::Button::new(theme::label(format!("{title} ↗"), 13.0, theme::LINK))
-                .frame(false);
-            if ui
-                .add(button)
+            if theme::text_button(ui, &format!("{title} ↗"), 13.0, theme::LINK)
                 .on_hover_text(url.as_str())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));

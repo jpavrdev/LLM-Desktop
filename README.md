@@ -1,12 +1,16 @@
 # GLM Desktop
 
-Aplicativo de desktop para Windows, escrito em Rust, que conversa com os modelos GLM da Z.ai
-e trabalha nos arquivos do computador. A interface e o conjunto de recursos foram inspirados
-no Claude Desktop.
+Aplicativo de desktop para Windows, escrito em Rust, que conversa com os modelos GLM da Z.ai,
+com modelos locais e com a IA de outros serviços, e trabalha nos arquivos do computador. A
+interface e o conjunto de recursos foram inspirados no Claude Desktop.
 
 ## O que ele faz
 
 - conversa com o GLM em streaming, com Markdown, código e histórico salvo no computador
+- usa também modelos locais, que rodam no próprio computador por um servidor como o Ollama
+  e não consomem o plano
+- usa a IA de outro serviço só com a chave dele: OpenAI, Claude, Gemini, DeepSeek, Groq,
+  Mistral, OpenRouter, xAI ou qualquer outro compatível
 - anexa arquivos à conversa: texto, PDF, Word (.docx), PowerPoint (.pptx) e Excel (.xlsx)
 - lê, cria e edita arquivos dentro de uma pasta de trabalho escolhida pelo usuário
 - roda comandos PowerShell na pasta de trabalho, por exemplo para executar scripts Python
@@ -16,6 +20,8 @@ no Claude Desktop.
 - mostra o uso do plano da Z.ai: limites da janela de 5 horas e da semana, quando reiniciam
   e quantos tokens já foram usados hoje e nos últimos 7 dias
 - escolha de modelo, de nível de raciocínio e de modo de permissão, na barra de status
+- fixa conversas no topo da lista e avisa quando a conversa está perto do limite de
+  contexto do modelo
 
 ## Instalação
 
@@ -29,7 +35,8 @@ na primeira vez.
 - Ferramentas de compilação da Microsoft ("Desenvolvimento de desktop com C++" no Visual
   Studio Build Tools). O instalador do Rust avisa se estiverem faltando
 - WebView2 Runtime. O Windows 11 já vem com ele
-- uma chave da API da Z.ai, criada no painel da Z.ai em API Keys
+- uma chave da API da Z.ai, criada no painel da Z.ai em API Keys. Só é preciso para os modelos
+  GLM; para conversar só com modelos locais, não
 
 Atenção ao Smart App Control. Com ele ligado, o Windows bloqueia qualquer programa compilado
 no próprio computador, e o GLM Desktop não abre. Para rodar é preciso desligá-lo em
@@ -56,8 +63,11 @@ para uma pasta fora dela. A compilação gera vários GB de arquivos temporário
 
 ### Primeiro uso
 
-Na primeira vez o programa abre em Configurações. Cole a chave da API da Z.ai. A chave fica
-escondida por padrão; o ícone do olho a mostra e o botão ao lado a copia.
+Na primeira vez o programa abre em Configurações. Para usar os modelos GLM, cole a chave da
+API da Z.ai. A chave fica escondida por padrão; o ícone do olho a mostra e o botão ao lado a
+copia. Quem quer só modelos locais vai direto em "Gerenciar…", no item Modelos locais. Quem
+quer a IA de outro serviço não precisa da chave da Z.ai: feche esta janela e veja a seção
+Outras IAs, mais abaixo.
 
 Para tarefas com arquivos, escolha uma pasta de trabalho no painel esquerdo. As ferramentas de
 arquivo só leem e alteram o que está dentro dela. Os comandos que o assistente roda não têm esse
@@ -74,7 +84,33 @@ limite: quem os controla é o modo de permissão.
 | Ctrl+Enter | aprova a ação que estiver pendente, com o campo vazio |
 | Ctrl+Enter | coloca a mensagem na fila, com o assistente trabalhando |
 | 1 a 5 | escolhe uma opção do menu Modo, com ele aberto |
+| P ou D | fixa ou apaga a conversa, com o menu dela aberto |
 | Enter | abre o endereço digitado na barra do navegador |
+
+### Conversas
+
+Cada conversa da lista tem um botão "…". Ele abre um menu com duas opções:
+
+- **Fixar:** leva a conversa para o topo da lista, com um alfinete ao lado. Fixar não conta
+  como uso recente. No menu, a opção passa a ser "Desafixar".
+- **Apagar:** abre a janela "Excluir conversa?", que espera a confirmação. Apagar remove a
+  conversa deste computador; o que já foi enviado ao modelo não volta.
+
+### Limite de contexto
+
+O contexto é o quanto o modelo consegue ler de cada vez. Faltando 15% dele, aparece um aviso
+acima da caixa de mensagem, com o que resta e um atalho para começar uma conversa nova.
+Faltando 5%, o aviso fica vermelho.
+
+| Modelo | Contexto |
+|---|---|
+| glm-5.4 | 1.000.000 tokens |
+| glm-5.1 | 200.000 tokens |
+| glm-4.5-air | 128.000 tokens |
+
+Para outro modelo, informe o limite em Configurações, em Contexto do modelo. Para modelos
+locais, vale o campo `context` de cada um. O aplicativo não compacta conversas: no limite,
+comece outra e leve um resumo.
 
 ### Barra de status
 
@@ -82,7 +118,11 @@ Fica abaixo da caixa de mensagem, na ordem modelo, nível do raciocínio, modo e
 Cada item abre um menu.
 
 O nível do raciocínio controla quanto o modelo pensa antes de responder: Leve, Médio, Alto
-(padrão) e Máx. Níveis altos demoram mais e consomem mais do plano.
+(padrão) e Máx. Níveis altos demoram mais e consomem mais do plano. Ele só existe nos modelos
+da Z.ai: com um modelo adicionado em uso (local ou de outro serviço), ele some da barra, e o
+anel de uso do plano dá lugar a uma marca com a origem do modelo: Local ou o nome do serviço.
+
+O menu Modelo tem três seções: Z.ai, Outras IAs e Neste computador.
 
 O modo de permissão controla quanto o assistente decide sozinho:
 
@@ -106,6 +146,102 @@ O botão do globo abre o navegador ao lado da conversa. Ele também abre sozinho
 assistente usa um site. A barra tem voltar, avançar, recarregar, o campo de endereço e um
 botão para abrir a página no navegador do computador.
 
+## Modelos locais
+
+Além dos modelos GLM, o programa usa modelos que rodam no próprio computador. Eles não
+consomem o plano da Z.ai e, depois de baixados, funcionam sem internet.
+
+### O que precisa
+
+Um servidor de modelos local. O programa acha sozinho estes, nos endereços padrão deles:
+
+| Servidor | Endereço | Onde baixar |
+|---|---|---|
+| Ollama | `http://localhost:11434/v1` | https://ollama.com/download |
+| LM Studio | `http://localhost:1234/v1` | https://lmstudio.ai |
+| llama.cpp | `http://localhost:8080/v1` | https://github.com/ggml-org/llama.cpp |
+
+Serve qualquer outro que entenda a API de chat da OpenAI. A velocidade depende da placa de
+vídeo e da memória do computador.
+
+### Adicionar um modelo
+
+1. Abra o servidor e deixe pelo menos um modelo instalado nele.
+2. No programa, clique em Modelo, na barra de status, e depois em "Adicionar modelo local…".
+3. A janela mostra os modelos do servidor. Clique em Adicionar.
+4. Escolha o modelo no mesmo menu Modelo, em "Neste computador".
+
+Com o Ollama, a janela traz também uma lista de modelos pequenos prontos para baixar. Quando o
+download termina, o modelo já fica adicionado e entra em uso, se não havia outro modelo local
+em uso.
+
+Para um servidor em outro endereço, digite o endereço e clique em Procurar modelos. Se o
+servidor não listar os modelos, use "Adicionar à mão", com o nome exatamente como o servidor o
+conhece.
+
+### Ferramentas
+
+Cada modelo local tem um nível de ferramentas, que você troca na janela Modelos locais:
+
+| Nível | O que o modelo pode fazer |
+|---|---|
+| Sem ferramentas | só conversa |
+| Arquivos | lê e cria arquivos, roda comandos e faz perguntas |
+| Tudo | também usa o navegador embutido e as skills |
+
+O padrão vem do tamanho do modelo: os pequenos começam em Arquivos. Modelos pequenos erram
+chamadas de ferramenta com facilidade, ainda mais quando têm muitas opções. Se o modelo
+descrever a ação em vez de executá-la, ou chamar uma ferramenta numa pergunta comum, diminua
+o nível. Os modos de permissão valem para os modelos locais do mesmo jeito.
+
+### Tamanho da conversa
+
+No Ollama, cada modelo local vê 8192 tokens de cada vez, cerca de 25 mil caracteres. O
+programa avisa quando a conversa chega perto disso. Para mudar o limite, edite o campo
+`context` do modelo no `config.json`. Em outros servidores, o limite é o que está configurado
+neles.
+
+Modelos locais recebem um prompt mais curto e respostas mais determinísticas (temperatura
+0,2) do que os da Z.ai, porque foi assim que erraram menos nos testes.
+
+## Outras IAs
+
+O programa também conversa com a IA de outro serviço, só com a chave dele. As mensagens vão
+para esse serviço, na conta dele; o plano da Z.ai não entra.
+
+| Serviço | Endereço que o programa usa |
+|---|---|
+| OpenAI | `https://api.openai.com/v1` |
+| Claude | `https://api.anthropic.com` |
+| Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| DeepSeek | `https://api.deepseek.com/v1` |
+| Groq | `https://api.groq.com/openai/v1` |
+| Mistral | `https://api.mistral.ai/v1` |
+| OpenRouter | `https://openrouter.ai/api/v1` |
+| xAI | `https://api.x.ai/v1` |
+
+### Adicionar um modelo
+
+1. Clique em Modelo, na barra de status, e depois em "Adicionar outra IA…".
+2. Escolha o serviço e cole a chave dele. A chave fica escondida; o ícone do olho a mostra.
+3. Clique em "Ver modelos". A janela lista o que o serviço tem para esta chave.
+4. Clique em Adicionar ao lado de um modelo.
+5. Escolha o modelo no menu Modelo, em "Outras IAs".
+
+O primeiro modelo adicionado entra em uso na hora. Os outros você escolhe no menu.
+
+Para um serviço que não está na lista, use "Outro…": digite o endereço dele e informe se a API
+é a da OpenAI ou a da Anthropic. Se o serviço não listar os modelos, use "Adicionar à mão",
+com o nome exatamente como o serviço o conhece.
+
+### O que muda
+
+- Modelos de outros serviços recebem todas as ferramentas e o prompt completo. O nível de
+  ferramentas dá para trocar na janela Outras IAs.
+- O limite de contexto começa com o valor do serviço, que é uma aproximação. Para ajustar,
+  edite o campo `context` do modelo no `config.json`.
+- A chave de cada serviço fica em texto puro no `config.json`, como a da Z.ai.
+
 ## Skills
 
 Uma skill é uma pasta com um arquivo `SKILL.md`:
@@ -126,15 +262,17 @@ e a descrição entram no prompt; o resto é carregado quando o modelo chama `lo
 
 | Local | Conteúdo |
 |---|---|
-| `%APPDATA%\glm-desktop\config.json` | chave da API, endereço, modelo, nível do raciocínio e pasta de trabalho |
+| `%APPDATA%\glm-desktop\config.json` | chave da API da Z.ai, chaves dos outros serviços, endereço, modelo, nível do raciocínio, pasta de trabalho, modelos adicionados e o que está em uso |
 | `%APPDATA%\glm-desktop\conversations\` | uma conversa por arquivo JSON |
 | `%APPDATA%\glm-desktop\skills\` | skills do usuário |
 | `%APPDATA%\glm-desktop\browser\` | logins e cookies dos sites visitados |
+| `%USERPROFILE%\.ollama\models\` | os modelos baixados pelo Ollama |
 
-A chave fica em texto puro no `config.json`. Não compartilhe esse arquivo.
+As chaves ficam em texto puro no `config.json`. Não compartilhe esse arquivo.
 
-As mensagens, o conteúdo dos arquivos lidos e o texto das páginas visitadas vão para a Z.ai,
-que é quem executa o modelo.
+As mensagens, o conteúdo dos arquivos lidos e o texto das páginas visitadas vão para quem
+executa o modelo: a Z.ai, por padrão. Com um modelo local, elas ficam no computador e vão só
+para o servidor local. Com um modelo de outro serviço, vão para esse serviço.
 
 ## Estrutura do projeto
 
@@ -142,7 +280,11 @@ que é quem executa o modelo.
 src/
   main.rs       abre a janela
   agent.rs      loop do agente: chama o modelo, roda as ferramentas, repete
-  api.rs        cliente da API com streaming
+  api.rs        cliente da API Messages (Z.ai, Claude) com streaming
+  openai.rs     cliente da API de chat da OpenAI: servidores locais e outros serviços
+  ollama.rs     API própria do Ollama
+  providers.rs  outros serviços de IA e as listas de modelos deles
+  context.rs    aviso de limite de contexto
   sse.rs        leitor do formato de streaming
   browser.rs    comandos do navegador e os scripts que agem na página
   tools.rs      ferramentas de arquivo, comando e navegador
@@ -158,6 +300,8 @@ src/
     chat_view.rs    mensagens, etapas, cartões de pedido
     browser.rs      navegador embutido (WebView2)
     bottom_bar.rs   barra de status e menus
+    local_models.rs janela de modelos locais
+    other_models.rs janela de outras IAs
     sidebar.rs      lista de conversas e pasta de trabalho
     settings.rs     janela de Configurações
     usage_view.rs   anel de uso e card de limites
@@ -175,11 +319,14 @@ thread da interface e espera a resposta.
 
 ```
 cargo test                            # testes rápidos, sem rede
-cargo test -- --ignored --nocapture   # testes contra a Z.ai de verdade
+cargo test -- --ignored --nocapture   # testes contra os serviços de verdade
 ```
 
 Os testes contra a Z.ai leem a chave do `config.json`, trabalham numa pasta temporária e
-gastam cota do plano.
+gastam cota do plano. Os dos modelos locais rodam quando há um Ollama aberto com algum modelo
+instalado; `GLM_DESKTOP_LOCAL_MODEL` escolhe o modelo e `GLM_DESKTOP_LOCAL_URL` aponta para
+outro servidor. Um último teste chama os oito serviços de outras IAs com uma chave que não
+existe, para conferir que cada um recusa e o programa avisa; não gasta nada.
 
 ## Limitações
 
@@ -188,4 +335,10 @@ gastam cota do plano.
 - páginas não recebem permissões de câmera, localização ou notificações
 - não tem ferramenta própria para criar arquivos Word, Excel ou PowerPoint
 - não tem conector MCP nem pré-visualização de artefatos
-- não há teste automático da interface
+- o programa não baixa nem roda modelos por conta própria: precisa de um servidor local
+- não compacta conversas longas. Perto do limite do modelo, só avisa
+- modelos locais pequenos erram bastante. Só o Ollama com os modelos Qwen 2.5 de 0,5B e 1,5B
+  foi testado
+- dos outros serviços de IA, só foi conferido o endereço e a recusa de chave inválida. Não
+  houve conversa de verdade com eles
+- a interface quase não tem teste automático: só o hover e o clique dos itens de menu, dos botões de texto e da lista de conversas
