@@ -865,6 +865,12 @@ pub fn system_prompt(
          ## Limites\n\
          - Crie e altere arquivos na pasta de trabalho; fora dela, só a pedido do usuário.\n\
          - Não apague nem substitua arquivos do usuário sem ele ter pedido.\n\n\
+         ## Artefatos\n\
+         - Quando o resultado for um conteúdo feito para ser visto, e não só lido aqui, crie um artefato com a ferramenta artifact: página HTML com estilo e script, desenho ou diagrama em SVG, documento longo em Markdown. Ele abre numa pré-visualização ao lado da conversa.\n\
+         - Resposta curta, trecho de código e explicação ficam na conversa. Arquivo para guardar no computador sai por write_file.\n\
+         - No HTML, ponha o estilo e o script dentro do próprio arquivo, escreva em português e faça a página se ajustar à largura do painel. Biblioteca de fora só por endereço https.\n\
+         - Para mudar um artefato, chame de novo com o mesmo id e o conteúdo inteiro.\n\
+         - Depois de criar, diga em uma frase o que a pessoa encontra ali. Não repita o código na resposta.\n\n\
          ## Auxiliares\n\
          - delegate_task passa uma tarefa a um auxiliar, que trabalha sem ver a conversa e devolve só a resposta. Ele lê arquivos e páginas da web; não grava, não roda comandos e não pergunta ao usuário.\n\
          - Use quando for preciso ler muita coisa (dezenas de arquivos, várias pastas ou páginas) e você quiser só o resultado: assim esta conversa não enche. Para ler um ou dois arquivos, leia direto.\n\
@@ -915,6 +921,8 @@ pub fn compact_prompt(
          - Não apague nem substitua arquivos do usuário sem ele ter pedido.\n\
          - delegate_task passa uma tarefa de leitura a um auxiliar e devolve a resposta dele. \
          Use só quando houver muita coisa para ler.\n\
+         - artifact cria um conteúdo para a pré-visualização ao lado da conversa: página HTML, \
+         SVG ou documento em Markdown. Use só quando o resultado for grande e feito para ser visto.\n\
          - Ao terminar, diga em uma frase o que foi feito.\n\n\
          {}{}{skills_index}",
         folders_text(workspace),
@@ -1857,6 +1865,72 @@ mod delegation_tests {
     }
 
     #[test]
+    fn an_artifact_is_only_checked_by_the_agent() {
+        let workspace = workspace();
+        let (address, _) = server(move |request| {
+            if results(request).is_empty() {
+                calls(&[
+                    (
+                        "artifact",
+                        json!({"id": "painel", "type": "text/html", "title": "Painel", "content": "<p>oi</p>"}),
+                    ),
+                    (
+                        "artifact",
+                        json!({"id": "quebrado", "type": "nada", "title": "Quebrado", "content": "x"}),
+                    ),
+                ])
+            } else {
+                text("Criei o painel ao lado.")
+            }
+        });
+        let (history, cancelled, error, seen) = run(&address, &workspace, "faça", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!((cancelled, error), (false, None));
+        assert_eq!(seen.started, ["artifact", "artifact"]);
+        // Nenhuma das duas pede confirmação, e nenhuma mexe em arquivo.
+        assert_eq!(seen.changed, [None, None], "{seen:?}");
+        let results = history[2].tool_results();
+        assert_eq!(
+            results[0].1,
+            "Artefato `Painel` pronto. A pessoa o vê na pré-visualização ao lado da conversa."
+        );
+        assert!(!results[0].2);
+        assert!(
+            results[1].2 && results[1].1.contains("Tipos aceitos"),
+            "{results:?}"
+        );
+        assert!(
+            history[3].text().contains("Criei o painel"),
+            "{}",
+            history[3].text()
+        );
+    }
+
+    #[test]
+    fn the_prompt_explains_artifacts() {
+        let full = system_prompt(None, "", PermissionMode::Automatic);
+        for part in [
+            "## Artefatos",
+            "ferramenta artifact",
+            "mesmo id",
+            "Não repita o código",
+            "write_file",
+        ] {
+            assert!(full.contains(part), "falta `{part}`");
+        }
+        assert!(compact_prompt(None, "", PermissionMode::Automatic, false).contains("artifact"));
+        assert!(!chat_prompt().contains("artifact"));
+        // Só com o conjunto completo de ferramentas, e nunca para os auxiliares.
+        assert!(!tools::definitions_for(ToolsMode::Files)
+            .iter()
+            .any(|tool| tool["name"] == "artifact"));
+        assert!(!tools::helper_definitions()
+            .iter()
+            .any(|tool| tool["name"] == "artifact"));
+    }
+
+    #[test]
     fn the_assistant_prompt_explains_the_helpers() {
         let full = system_prompt(None, "", PermissionMode::Automatic);
         for part in [
@@ -2437,6 +2511,44 @@ mod live_tests {
                 .any(|step| step.summary.contains("Ler a página")),
             "{traces:?}"
         );
+    }
+
+    /// O assistente de verdade cria um artefato pela ferramenta certa, sem
+    /// gravar arquivo nem pedir confirmação.
+    #[test]
+    #[ignore]
+    fn the_assistant_creates_an_artifact_when_asked() {
+        let Some(live) = setup() else {
+            return;
+        };
+        let (history, error, approvals, started) = run_in_mode(
+            &live,
+            "Crie um artefato com a ferramenta artifact: uma página HTML (tipo text/html) com o \
+             id `ola`, o título `Cumprimento` e, no conteúdo, um título h1 escrito Olá. Não use \
+             outra ferramenta e não grave arquivo. No fim responda só: pronto",
+            PermissionMode::Automatic,
+            "deny",
+        );
+        let files = std::fs::read_dir(&live.workspace).map(|entries| entries.count());
+        let _ = std::fs::remove_dir_all(&live.workspace);
+
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(approvals, 0, "criar um artefato não pede confirmação");
+        assert_eq!(started, ["artifact"]);
+        let artifacts = crate::artifacts::from_history(&history);
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].id, "ola");
+        assert_eq!(artifacts[0].latest().title, "Cumprimento");
+        assert_eq!(artifacts[0].latest().kind, crate::artifacts::Kind::Html);
+        assert!(
+            artifacts[0].latest().content.contains("Olá"),
+            "{}",
+            artifacts[0].latest().content
+        );
+        // Artefato não é arquivo: nada foi gravado na pasta de trabalho.
+        assert_eq!(files.ok(), Some(0));
+        let mut repaired = history.clone();
+        assert!(!crate::model::repair_history(&mut repaired));
     }
 
     /// O loop completo com um modelo local (Ollama aberto na máquina). O modelo

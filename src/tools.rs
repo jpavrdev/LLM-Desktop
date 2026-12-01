@@ -180,6 +180,7 @@ pub fn definitions_for(mode: ToolsMode) -> Vec<Value> {
             let mut tools = core_definitions();
             tools.push(skill_definition());
             tools.push(delegate_definition());
+            tools.push(artifact_definition());
             tools.extend(browser_definitions());
             tools
         }
@@ -339,6 +340,30 @@ fn fetch_definition() -> Value {
     )
 }
 
+/// Criar ou atualizar um artefato, que aparece numa pré-visualização ao lado
+/// da conversa. Só no modo completo: os modelos pequenos escrevem melhor o
+/// conteúdo direto na resposta.
+fn artifact_definition() -> Value {
+    tool(
+        "artifact",
+        "Cria ou atualiza um artefato: um conteúdo que abre numa pré-visualização ao lado da \
+         conversa, maior do que a resposta. Use quando o resultado for feito para ser visto: \
+         página HTML com estilo e script, desenho ou diagrama em SVG, documento longo em \
+         Markdown. Para gravar arquivo no computador, use write_file, não esta. Para mudar um \
+         artefato já criado, chame de novo com o mesmo id e o conteúdo inteiro.",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Nome curto do artefato, em letras minúsculas e hífens (por exemplo painel-vendas). É o mesmo id para atualizar."},
+                "type": {"type": "string", "enum": ["text/html", "image/svg+xml", "text/markdown"], "description": "O tipo do conteúdo."},
+                "title": {"type": "string", "description": "Título curto, que aparece acima da pré-visualização."},
+                "content": {"type": "string", "description": "O conteúdo inteiro: o HTML da página, o SVG ou o Markdown. No HTML, ponha o estilo e o script dentro do próprio arquivo."}
+            },
+            "required": ["id", "type", "title", "content"]
+        }),
+    )
+}
+
 /// Carregar uma skill. Só no modo completo: depende da lista de skills no
 /// prompt.
 fn skill_definition() -> Value {
@@ -445,6 +470,16 @@ pub fn summarize(name: &str, input: &Value) -> String {
             format!("Executar comando: {}", clip(&first_line, 90))
         }
         "load_skill" => format!("Carregar a skill {}", text("skill")),
+        // Criar ou atualizar depende de quantas versões já havia: a interface
+        // ajusta o verbo.
+        "artifact" => {
+            let title = text("title");
+            if title.is_empty() {
+                "Criar um artefato".to_string()
+            } else {
+                format!("Criar o artefato {}", clip(&title, 70))
+            }
+        }
         "ask_user" => "Fazer uma pergunta".to_string(),
         // O título da linha é a primeira linha da tarefa; o que o auxiliar fez
         // entra depois, na própria linha (ver `helper_label`, na interface).
@@ -528,9 +563,20 @@ pub fn execute_tracked(ctx: &ToolContext, name: &str, input: &Value) -> Result<R
             crate::fetch::read(input["url"].as_str().unwrap_or(""))?,
             None,
         ),
+        "artifact" => (create_artifact(input)?, None),
         other => return Err(format!("Ferramenta desconhecida: `{other}`")),
     };
     Ok(Ran { output, change })
+}
+
+/// Confere a chamada do artefato. Quem o mostra é a interface: o conteúdo
+/// chega a ela pelo evento do fim da ferramenta.
+fn create_artifact(input: &Value) -> Result<String, String> {
+    let created = crate::artifacts::parse("", input)?;
+    Ok(format!(
+        "Artefato `{}` pronto. A pessoa o vê na pré-visualização ao lado da conversa.",
+        created.title
+    ))
 }
 
 fn load_skill(ctx: &ToolContext, input: &Value) -> Result<String, String> {
@@ -1105,11 +1151,14 @@ mod tests {
         let all = names(definitions_for(ToolsMode::All));
         assert!(all.contains(&"load_skill".to_string()));
         assert!(all.contains(&"delegate_task".to_string()));
+        assert!(all.contains(&"artifact".to_string()));
         assert_eq!(all, names(definitions()));
         if cfg!(windows) {
             assert!(all.contains(&"browser_open".to_string()));
-            assert_eq!(all.len(), 13);
+            assert_eq!(all.len(), 14);
         }
+        // Artefato não pede confirmação: é só uma pré-visualização.
+        assert!(!needs_approval(crate::artifacts::TOOL));
         // O assistente não recebe a leitura de páginas por pedido: ela é dos
         // auxiliares, que não têm o navegador.
         assert!(!all.contains(&"fetch_page".to_string()));
@@ -1140,6 +1189,32 @@ mod tests {
             summarize("fetch_page", &json!({"url": "https://example.com"})),
             "Ler a página https://example.com"
         );
+        assert_eq!(
+            summarize("artifact", &json!({"title": "Painel de vendas"})),
+            "Criar o artefato Painel de vendas"
+        );
+        assert_eq!(summarize("artifact", &json!({})), "Criar um artefato");
+    }
+
+    #[test]
+    fn an_artifact_is_checked_here_and_shown_by_the_interface() {
+        let ctx = context(std::env::temp_dir());
+        // A ferramenta só confere: nada toca em arquivo, e quem mostra é a interface.
+        let ok =
+            json!({"id": "painel", "type": "text/html", "title": "Painel", "content": "<p>oi</p>"});
+        let ran = execute_tracked(&ctx, "artifact", &ok).unwrap();
+        assert_eq!(
+            ran.output,
+            "Artefato `Painel` pronto. A pessoa o vê na pré-visualização ao lado da conversa."
+        );
+        assert!(ran.change.is_none());
+        let error = execute(
+            &ctx,
+            "artifact",
+            &json!({"id": "x", "type": "text/html", "title": "Sem conteúdo"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("`content`"), "{error}");
     }
 
     #[test]

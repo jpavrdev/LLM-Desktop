@@ -19,6 +19,8 @@ interface e o conjunto de recursos foram inspirados no Claude Desktop.
   devolvem só o resultado
 - guarda cópia de cada arquivo que o assistente cria ou altera: a conversa mostra a diferença,
   linha a linha, e cada alteração tem um botão para desfazer
+- cria artefatos: página HTML, desenho em SVG ou documento em Markdown, que abrem numa
+  pré-visualização ao lado da conversa
 - abre um navegador ao lado da conversa, em que o assistente abre sites, lê páginas, clica
   em links e preenche formulários
 - mostra o uso do plano da Z.ai: limites da janela de 5 horas e da semana, quando reiniciam
@@ -153,6 +155,39 @@ as cópias passarem de 512 MB no total, as mais antigas saem na próxima vez que
 
 Arquivo alterado por um comando que o assistente rodou, como um script que reescreve arquivos,
 não tem cópia. Para isso, só um controle de versão na pasta.
+
+### Artefatos
+
+Quando o resultado é um conteúdo feito para ser visto, e não só lido na conversa, o assistente
+cria um artefato. Ele abre numa pré-visualização no painel da direita, no lugar do navegador. Há
+três tipos:
+
+- página HTML, com estilo e script dentro dela: um painel, uma calculadora, um jogo
+- desenho ou diagrama em SVG
+- documento longo em Markdown
+
+O assistente decide quando usar. Para pedir, escreva algo como "mostre isso como um painel ao
+lado". Na conversa, cada artefato é uma linha, "Criar o artefato" ou "Atualizar o artefato", com
+um atalho "Ver" que abre a pré-visualização.
+
+A barra da pré-visualização tem o título, as versões e dois botões. O assistente atualiza um
+artefato chamando de novo com o mesmo id, e as setas voltam às versões anteriores. "Copiar" põe
+o código na área de transferência. "Salvar" grava o conteúdo num arquivo `.html`, `.svg` ou
+`.md`. O X fecha o painel. Com o painel mostrando um artefato, o botão do globo volta ao
+navegador.
+
+O que vale saber:
+
+- o artefato fica dentro da conversa, no arquivo dela. Não é arquivo no computador; para isso o
+  assistente usa a ferramenta de gravar arquivo
+- página HTML roda com scripts. Ela não enxerga os logins do navegador embutido e não recebe
+  permissões de câmera, localização ou notificações. Links de dentro dela abrem no navegador do
+  computador
+- uma página pode usar bibliotecas por endereço `https`. Sem internet, só o que está dentro
+  dela funciona
+- documento em Markdown é desenhado pelo próprio programa, com o visual da conversa
+- artefato é conteúdo criado pela IA. Não digite senhas nem dados pessoais em uma página que ele
+  gerou
 
 ### Limite de contexto
 
@@ -338,7 +373,8 @@ e a descrição entram no prompt; o resto é carregado quando o modelo chama `lo
 
 As chaves ficam em texto puro no `config.json`. Não compartilhe esse arquivo. As cópias em
 `changes\` têm o conteúdo dos arquivos alterados: se o assistente editar um arquivo de senhas, uma
-cópia fica lá até a conversa ser apagada.
+cópia fica lá até a conversa ser apagada. Os artefatos também ficam no arquivo da conversa, com
+o conteúdo inteiro.
 
 As mensagens, o conteúdo dos arquivos lidos e o texto das páginas visitadas vão para quem
 executa o modelo: a Z.ai, por padrão. Com um modelo local, elas ficam no computador e vão só
@@ -358,6 +394,7 @@ src/
   sse.rs        leitor do formato de streaming
   browser.rs    comandos do navegador e os scripts que agem na página
   tools.rs      ferramentas de arquivo, comando e navegador
+  artifacts.rs  artefatos: o que o assistente cria para a pré-visualização
   changes.rs    cópia dos arquivos alterados, para ver a diferença e desfazer
   helper.rs     auxiliares a quem o assistente passa tarefas de leitura
   fetch.rs      leitura de páginas da web sem o navegador embutido
@@ -372,6 +409,8 @@ src/
     shell.rs        barra do topo, conversa, caixa de mensagem
     chat_view.rs    mensagens, etapas, cartões de pedido
     browser.rs      navegador embutido (WebView2)
+    artifact_bar.rs lista de artefatos e barra da pré-visualização
+    preview.rs      pré-visualização dos artefatos (WebView2)
     bottom_bar.rs   barra de status e menus
     local_models.rs janela de modelos locais
     other_models.rs janela de outras IAs
@@ -410,7 +449,8 @@ existe, para conferir que cada um recusa e o programa avisa; não gasta nada.
 - o navegador tem uma aba só e trabalha com o texto da página, sem ver imagens
 - páginas não recebem permissões de câmera, localização ou notificações
 - não tem ferramenta própria para criar arquivos Word, Excel ou PowerPoint
-- não tem conector MCP nem pré-visualização de artefatos
+- não tem conector MCP
+- artefato aceita HTML, SVG e Markdown. Não roda React nem outros componentes
 - o programa não baixa nem roda modelos por conta própria: precisa de um servidor local
 - não compacta conversas longas. Perto do limite do modelo, só avisa
 - desfazer cobre só o que o assistente grava com as ferramentas de arquivo. O que um comando roda
@@ -419,4 +459,4 @@ existe, para conferir que cada um recusa e o programa avisa; não gasta nada.
   foi testado
 - dos outros serviços de IA, só foi conferido o endereço e a recusa de chave inválida. Não
   houve conversa de verdade com eles
-- a interface quase não tem teste automático: só o hover e o clique dos itens de menu, dos botões de texto, da lista de conversas, das linhas de auxiliares e do botão de desfazer
+- a interface quase não tem teste automático: só o hover e o clique dos itens de menu, dos botões de texto, da lista de conversas, das linhas de auxiliares, do botão de desfazer e do atalho de artefatos

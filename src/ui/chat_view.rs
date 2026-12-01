@@ -1,6 +1,7 @@
 //! Conversão dos turnos em itens de tela e a renderização da conversa.
 
 use super::{icons, md, theme};
+use crate::artifacts;
 use crate::changes;
 use crate::model::{Block, FileChange, Role, Turn, Usage};
 use crate::tools;
@@ -56,6 +57,8 @@ pub enum Action {
     /// Devolve a versão anterior de uma alteração que não dá para desfazer
     /// sem apagar o que veio depois (o usuário já viu o aviso).
     Restore(String),
+    /// Mostra um artefato na pré-visualização ao lado da conversa.
+    ShowArtifact(String),
 }
 
 /// O que a conversa precisa de fora para ser desenhada.
@@ -139,6 +142,8 @@ pub enum PendingAction {
 
 pub fn items_from_history(messages: &[Turn]) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
+    // Artefatos já criados nesta conversa: a próxima chamada com o mesmo id atualiza.
+    let mut created: HashSet<String> = HashSet::new();
     for (index, turn) in messages.iter().enumerate() {
         match turn.role {
             Role::User => {
@@ -192,7 +197,17 @@ pub fn items_from_history(messages: &[Turn]) -> Vec<Item> {
                         continue;
                     }
                     let (output, is_error) = find_result(messages, index, &id);
-                    let summary = tools::summarize(&name, &input);
+                    let summary = if name == artifacts::TOOL {
+                        // A linha diz se cria ou atualiza, conforme as versões
+                        // que já deram certo.
+                        let artifact_id = artifacts::parse(&id, &input)
+                            .map(|created| created.id)
+                            .unwrap_or_else(|_| id.clone());
+                        let first = is_error || created.insert(artifact_id);
+                        artifact_summary(&input, first)
+                    } else {
+                        tools::summarize(&name, &input)
+                    };
                     // O registro da alteração ficou guardado junto do resultado.
                     let change = find_change(messages, index, &id);
                     // Numa delegação, o caminho do auxiliar ficou guardado junto do resultado.
@@ -473,6 +488,7 @@ fn activity_block(
                         |_| {},
                     ),
                     Item::Tool {
+                        id: call,
                         name,
                         summary,
                         input,
@@ -494,6 +510,12 @@ fn activity_block(
                         let name = name.clone();
                         let helper = helper.clone();
                         let change = change.clone();
+                        // Artefato: a linha mostra o conteúdo e leva à pré-visualização.
+                        let artifact = if name == artifacts::TOOL {
+                            artifacts::parse(call, &input).ok()
+                        } else {
+                            None
+                        };
                         // Numa delegação, a linha diz o que o auxiliar fez, não
                         // como foi a chamada.
                         let label = match &helper {
@@ -518,6 +540,10 @@ fn activity_block(
                                         failed,
                                         start + position,
                                     );
+                                    return;
+                                }
+                                if let Some(created) = &artifact {
+                                    artifact_body(ui, created, running, start + position);
                                     return;
                                 }
                                 if let Some(change) = &change {
@@ -575,7 +601,27 @@ fn activity_block(
                                 ui.add_space(4.0);
                             },
                             |ui| {
-                                undo_control(ui, change.as_ref(), &view.blocked, view.busy, actions)
+                                undo_control(
+                                    ui,
+                                    change.as_ref(),
+                                    &view.blocked,
+                                    view.busy,
+                                    actions,
+                                );
+                                // Artefato criado: à direita, o atalho para a
+                                // pré-visualização.
+                                if let Some(created) = &artifact {
+                                    if !running
+                                        && !failed
+                                        && theme::text_button(ui, "Ver", 12.5, theme::MUTED)
+                                            .on_hover_text(
+                                                "Abre na pré-visualização ao lado da conversa",
+                                            )
+                                            .clicked()
+                                    {
+                                        actions.push(Action::ShowArtifact(created.id.clone()));
+                                    }
+                                }
                             },
                         );
                     }
@@ -583,6 +629,58 @@ fn activity_block(
                 }
             }
         });
+}
+
+/// O texto da linha de um artefato: criar na primeira versão, atualizar nas
+/// seguintes.
+pub fn artifact_summary(input: &Value, first: bool) -> String {
+    let title = input["title"].as_str().map(str::trim).unwrap_or_default();
+    if title.is_empty() {
+        return "Criar um artefato".to_string();
+    }
+    format!(
+        "{} o artefato {}",
+        if first { "Criar" } else { "Atualizar" },
+        tools::clip(title, 70)
+    )
+}
+
+/// O que aparece ao abrir a linha de um artefato: o tipo, o título e o
+/// conteúdo. Enquanto a ferramenta roda, só o aviso.
+fn artifact_body(ui: &mut Ui, created: &artifacts::Created, running: bool, id: usize) {
+    ui.add_space(2.0);
+    caption(ui, format!("{} · {}", created.kind.label(), created.title));
+    if running {
+        ui.horizontal(|ui| {
+            ui.add_space(30.0);
+            ui.spinner();
+            ui.label(theme::label("criando…", 13.0, theme::MUTED));
+        });
+    } else {
+        framed_text(
+            ui,
+            &clip(&created.content, MAX_OUTPUT_SHOWN),
+            "artefato",
+            id,
+            false,
+        );
+    }
+    ui.add_space(4.0);
+}
+
+/// A entrada da ferramenta `tool` cujo resultado acabou de chegar, entre os
+/// itens em andamento. É por ela que a interface fica sabendo, por exemplo, do
+/// conteúdo de um artefato. Outra ferramenta com o mesmo id não conta.
+pub fn tool_input(live: &[Item], id: &str, tool: &str) -> Option<Value> {
+    live.iter().rev().find_map(|item| match item {
+        Item::Tool {
+            id: tool_id,
+            name,
+            input,
+            ..
+        } if tool_id == id && name == tool => Some(input.clone()),
+        _ => None,
+    })
 }
 
 /// À direita da linha de uma alteração em arquivo: o botão de desfazer. Fica
@@ -1779,5 +1877,182 @@ mod tests {
         assert_eq!(line_counts(1, 0), "1 linha adicionada");
         assert_eq!(line_counts(0, 2), "2 linhas removidas");
         assert_eq!(line_counts(0, 0), "Nenhuma linha de texto mudou.");
+    }
+
+    const RESULT: &str =
+        "Artefato `Painel` pronto. A pessoa o vê na pré-visualização ao lado da conversa.";
+
+    fn artifact(call: &str, input: Value) -> Item {
+        Item::Tool {
+            id: call.to_string(),
+            name: "artifact".to_string(),
+            summary: String::new(),
+            input,
+            output: Some(RESULT.to_string()),
+            is_error: false,
+            helper: None,
+            change: None,
+        }
+    }
+
+    /// Onde fica o atalho "Ver" da primeira linha (texto curto, encostado na seta).
+    fn on_view(block: Rect) -> egui::Pos2 {
+        pos2(block.right() - 47.0, block.top() + 13.0)
+    }
+
+    #[test]
+    fn the_row_of_an_artifact_opens_the_preview() {
+        let ctx = egui::Context::default();
+        let item = artifact(
+            "a",
+            json!({"id": "painel", "type": "text/html", "title": "Painel de vendas", "content": "<p>oi</p>"}),
+        );
+        let (actions, block) = drawn(&ctx, vec![item.clone()], Vec::new(), &[], false);
+        assert!(actions.is_empty());
+        // Um clique em "Ver" pede a pré-visualização do artefato…
+        let (actions, _) = drawn(
+            &ctx,
+            vec![item.clone()],
+            test_ui::tap(on_view(block)),
+            &[],
+            false,
+        );
+        assert_eq!(actions, [Action::ShowArtifact("painel".to_string())]);
+        // …também com o assistente trabalhando: só ver, não muda nada…
+        let (actions, _) = drawn(
+            &ctx,
+            vec![item.clone()],
+            test_ui::tap(on_view(block)),
+            &[],
+            true,
+        );
+        assert_eq!(actions.len(), 1);
+        // …e o clique é do botão: a linha continua fechada.
+        let (_, closed) = drawn(&ctx, vec![item.clone()], Vec::new(), &[], false);
+        assert!(
+            (closed.height() - block.height()).abs() < 1.0,
+            "a linha não abre pelo botão: {closed:?}"
+        );
+        // Aberta, a linha mostra o conteúdo, e não a chamada em JSON.
+        let on_label = pos2(block.left() + 120.0, block.top() + 13.0);
+        let _ = drawn(&ctx, vec![item.clone()], test_ui::tap(on_label), &[], false);
+        let (_, open) = drawn(&ctx, vec![item], Vec::new(), &[], false);
+        assert!(open.height() > block.height() + 40.0, "{open:?}");
+    }
+
+    #[test]
+    fn a_failed_artifact_has_no_shortcut() {
+        let ctx = egui::Context::default();
+        let mut item = artifact(
+            "a",
+            json!({"id": "x", "type": "nada", "title": "T", "content": "c"}),
+        );
+        if let Item::Tool {
+            output, is_error, ..
+        } = &mut item
+        {
+            *output = Some("Tipos aceitos: text/html…".to_string());
+            *is_error = true;
+        }
+        let (actions, block) = drawn(&ctx, vec![item.clone()], Vec::new(), &[], false);
+        assert!(actions.is_empty());
+        let (actions, _) = drawn(&ctx, vec![item], test_ui::tap(on_view(block)), &[], false);
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn artifact_rows_say_whether_they_create_or_update() {
+        let turn = |role, content, file_changes| Turn {
+            role,
+            content,
+            attachments: Vec::new(),
+            usage: None,
+            thinking_ms: None,
+            helper_traces: Vec::new(),
+            file_changes,
+        };
+        let call = |id: &str, input: Value| Block::ToolUse {
+            id: id.to_string(),
+            name: "artifact".to_string(),
+            input,
+        };
+        let result = |id: &str, is_error: bool| Block::ToolResult {
+            tool_use_id: id.to_string(),
+            content: "ok".to_string(),
+            is_error,
+        };
+        let page = |title: &str, kind: &str| json!({"id": "painel", "type": kind, "title": title, "content": "<p>oi</p>"});
+        let history = vec![
+            turn(
+                Role::Assistant,
+                vec![call("a", page("Painel", "text/html"))],
+                Vec::new(),
+            ),
+            turn(Role::User, vec![result("a", false)], Vec::new()),
+            turn(
+                Role::Assistant,
+                vec![call("b", page("Painel v2", "text/html"))],
+                Vec::new(),
+            ),
+            turn(Role::User, vec![result("b", false)], Vec::new()),
+            // Chamada que deu erro não conta como versão.
+            turn(
+                Role::Assistant,
+                vec![call("c", page("Quebrado", "nada"))],
+                Vec::new(),
+            ),
+            turn(Role::User, vec![result("c", true)], Vec::new()),
+            turn(
+                Role::Assistant,
+                vec![call("d", page("Painel v3", "text/html"))],
+                Vec::new(),
+            ),
+            turn(Role::User, vec![result("d", false)], Vec::new()),
+            turn(
+                Role::Assistant,
+                vec![call(
+                    "e",
+                    json!({"type": "text/html", "title": "Sem título", "content": "x"}),
+                )],
+                Vec::new(),
+            ),
+            turn(Role::User, vec![result("e", false)], Vec::new()),
+        ];
+        let said: Vec<String> = items_from_history(&history)
+            .iter()
+            .filter_map(|item| match item {
+                Item::Tool { summary, .. } => Some(summary.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "Criar o artefato Painel",
+                "Atualizar o artefato Painel v2",
+                "Criar o artefato Quebrado",
+                "Atualizar o artefato Painel v3",
+                "Criar o artefato Sem título",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_input_of_a_finished_tool_is_found_among_the_running_items() {
+        let mut live = vec![
+            artifact("a", json!({"id": "painel"})),
+            artifact("b", json!({"id": "outro"})),
+        ];
+        if let Item::Tool { output, .. } = &mut live[1] {
+            *output = None;
+        }
+        assert_eq!(
+            tool_input(&live, "b", "artifact").unwrap(),
+            json!({"id": "outro"})
+        );
+        assert_eq!(tool_input(&live, "a", "artifact").unwrap()["id"], "painel");
+        assert!(tool_input(&live, "nada", "artifact").is_none());
+        // Só a ferramenta pedida: outra com o mesmo id não vale.
+        assert!(tool_input(&live, "a", "write_file").is_none());
     }
 }

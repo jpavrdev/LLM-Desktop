@@ -1,5 +1,6 @@
 //! Estado do aplicativo e a lógica que liga a interface ao agente.
 
+mod artifact_bar;
 mod bottom_bar;
 #[cfg(windows)]
 mod browser;
@@ -8,6 +9,8 @@ mod icons;
 mod local_models;
 mod md;
 mod other_models;
+#[cfg(windows)]
+mod preview;
 mod settings;
 mod shell;
 mod sidebar;
@@ -16,6 +19,7 @@ mod usage_view;
 
 use crate::agent::{self, Event, Request};
 use crate::api::Client;
+use crate::artifacts;
 use crate::changes;
 use crate::config::{self, Config, Source, ToolsMode};
 use crate::context;
@@ -28,7 +32,7 @@ use crate::store::{ConversationMeta, Store};
 use crate::tools::{self, ToolContext};
 use crate::usage::{self, UsageReport};
 use chat_view::{HelperView, Item, Pending};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -101,6 +105,24 @@ pub struct App {
     /// Alterações cujo arquivo mudou depois delas: nelas só resta restaurar a
     /// versão anterior.
     pub blocked_changes: HashSet<String>,
+
+    /// Artefatos da conversa aberta, com suas versões, e de quando foram
+    /// calculados (o id da conversa e o tamanho do histórico).
+    pub artifacts: Vec<artifacts::Artifact>,
+    pub artifacts_from: (String, usize),
+    /// O artefato mostrado no painel da direita, e a versão escolhida de cada
+    /// um (por padrão, a última).
+    pub artifact_open: Option<String>,
+    pub artifact_version: HashMap<String, usize>,
+    /// A pré-visualização dos artefatos: um WebView2 no painel da direita.
+    #[cfg(windows)]
+    pub preview: Option<preview::Preview>,
+    /// A página que ela mostra (ou a última que mostrou), a marca dela e de quando
+    /// foi calculada: só se refaz quando o artefato, a versão ou a conversa mudam.
+    #[cfg(windows)]
+    pub preview_page: Option<(String, u64)>,
+    #[cfg(windows)]
+    pub preview_key: Option<(String, Option<usize>, (String, usize))>,
 
     /// Se o campo de mensagem estava com o foco no quadro anterior; só então o
     /// Enter envia (senão ele seria do campo que tem o foco, como o endereço).
@@ -267,6 +289,16 @@ impl App {
             always_allow: Arc::new(Mutex::new(HashSet::new())),
             diffs: changes::DiffCache::new(),
             blocked_changes: HashSet::new(),
+            artifacts: Vec::new(),
+            artifacts_from: (String::new(), usize::MAX),
+            artifact_open: None,
+            artifact_version: HashMap::new(),
+            #[cfg(windows)]
+            preview: None,
+            #[cfg(windows)]
+            preview_page: None,
+            #[cfg(windows)]
+            preview_key: None,
             live: Vec::new(),
             pending: Vec::new(),
             banner: if ready {
@@ -779,6 +811,156 @@ impl App {
                     app.preview_menu = Some(which);
                 }
             }
+            // Artefatos, sem gastar tokens: uma conversa em que o assistente fez
+            // um painel em HTML (duas versões) e um desenho em SVG, com o
+            // painel aberto na pré-visualização.
+            Ok("artefatos" | "artefatos-svg" | "artefatos-md") => {
+                let dashboard = |accent: &str, lead: &str| {
+                    format!(
+                        r#"<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><title>Painel de vendas</title><style>
+body {{ margin: 0; padding: 28px; font-family: "Segoe UI", system-ui, sans-serif; color: #1f1f1e; background: {lead}; }}
+h1 {{ font-size: 20px; margin: 0 0 4px; }}
+p {{ margin: 0 0 20px; color: #6b6a64; font-size: 13.5px; }}
+.cards {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 22px; }}
+.card {{ background: #fff; border: 1px solid #e6e4dc; border-radius: 12px; padding: 14px 16px; }}
+.card span {{ display: block; font-size: 12px; color: #6b6a64; margin-bottom: 6px; }}
+.card strong {{ font-size: 22px; }}
+.card em {{ font-style: normal; font-size: 12px; margin-left: 6px; color: #2f7d4f; }}
+table {{ width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e6e4dc; border-radius: 12px; font-size: 13.5px; }}
+th, td {{ text-align: left; padding: 9px 14px; border-bottom: 1px solid #efede6; }}
+th {{ background: #f5f4ef; font-weight: 600; }}
+tr:last-child td {{ border-bottom: 0; }}
+.bar {{ height: 8px; background: #e6e4dc; border-radius: 4px; overflow: hidden; min-width: 90px; }}
+.bar i {{ display: block; height: 100%; background: {accent}; }}
+</style></head><body>
+<h1>Painel de vendas</h1>
+<p>Outubro a dezembro de 2026</p>
+<div class="cards">
+<div class="card"><span>Total</span><strong>R$ 620.450</strong><em>+21%</em></div>
+<div class="card"><span>Pedidos</span><strong>1.284</strong><em>+9%</em></div>
+<div class="card"><span>Ticket médio</span><strong>R$ 483</strong><em>+11%</em></div>
+</div>
+<table>
+<tr><th>Mês</th><th>Vendas</th><th>Participação</th></tr>
+<tr><td>Outubro</td><td>R$ 182.400</td><td><div class="bar"><i style="width:62%"></i></div></td></tr>
+<tr><td>Novembro</td><td>R$ 201.150</td><td><div class="bar"><i style="width:68%"></i></div></td></tr>
+<tr><td>Dezembro</td><td>R$ 236.900</td><td><div class="bar"><i style="width:100%"></i></div></td></tr>
+</table>
+</body></html>"#
+                    )
+                };
+                let drawing = r##"<svg xmlns="http://www.w3.org/2000/svg" width="560" height="200" viewBox="0 0 560 200" font-family="Segoe UI, sans-serif" font-size="13">
+<defs><marker id="seta" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="#8a8983"/></marker></defs>
+<g fill="#fff" stroke="#c96a47" stroke-width="1.5">
+<rect x="20" y="76" width="130" height="48" rx="10"/><rect x="215" y="76" width="130" height="48" rx="10"/><rect x="410" y="76" width="130" height="48" rx="10"/>
+</g>
+<g fill="#1f1f1e" text-anchor="middle"><text x="85" y="104">Pedido</text><text x="280" y="104">Aprovação</text><text x="475" y="104">Pagamento</text></g>
+<g stroke="#8a8983" stroke-width="1.5" marker-end="url(#seta)"><line x1="150" y1="100" x2="208" y2="100"/><line x1="345" y1="100" x2="403" y2="100"/></g>
+</svg>"##;
+                let turn = |role, content| Turn {
+                    role,
+                    content,
+                    attachments: Vec::new(),
+                    usage: None,
+                    thinking_ms: None,
+                    helper_traces: Vec::new(),
+                    file_changes: Vec::new(),
+                };
+                let call = |id: &str, input: serde_json::Value| Block::ToolUse {
+                    id: id.to_string(),
+                    name: artifacts::TOOL.to_string(),
+                    input,
+                };
+                let result = |id: &str| Block::ToolResult {
+                    tool_use_id: id.to_string(),
+                    content:
+                        "Artefato pronto. A pessoa o vê na pré-visualização ao lado da conversa."
+                            .to_string(),
+                    is_error: false,
+                };
+                let mut conversation = Conversation::new();
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![Block::Text {
+                        text: "Monte um painel com as vendas de outubro a dezembro: total, \
+                               pedidos, ticket médio e a participação de cada mês."
+                            .to_string(),
+                    }],
+                ));
+                conversation.messages.push(turn(
+                    Role::Assistant,
+                    vec![call("u1", serde_json::json!({"id": "painel-vendas", "type": "text/html", "title": "Painel de vendas", "content": dashboard("#217a4b", "#f2f4ef")}))],
+                ));
+                conversation
+                    .messages
+                    .push(turn(Role::User, vec![result("u1")]));
+                conversation.messages.push(turn(
+                    Role::Assistant,
+                    vec![Block::Text {
+                        text: "Criei o **Painel de vendas** ao lado: três cartões com os totais \
+                               e a participação de cada mês."
+                            .to_string(),
+                    }],
+                ));
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![Block::Text {
+                        text: "Passe o tom para terracota, com fundo claro, e desenhe o fluxo \
+                               de aprovação de um pedido."
+                            .to_string(),
+                    }],
+                ));
+                let report = r##"# Resumo do trimestre
+
+O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembro.
+
+## O que pesou
+
+- **Dezembro** responde por 38% do total, com a campanha de fim de ano.
+- O **ticket médio** subiu de R$ 435 para R$ 483.
+- Outubro foi o mês mais fraco, igual ao ano passado.
+
+## Por mês
+
+| Mês | Vendas | Pedidos |
+|---|---:|---:|
+| Outubro | R$ 182.400 | 371 |
+| Novembro | R$ 201.150 | 412 |
+| Dezembro | R$ 236.900 | 501 |
+
+## Recomendações
+
+1. Antecipar em duas semanas a próxima campanha.
+2. Repetir o combo de dezembro, que teve o melhor ticket.
+
+> Números consolidados em 02/01/2027.
+"##;
+                conversation.messages.push(turn(
+                    Role::Assistant,
+                    vec![
+                        call("u2", serde_json::json!({"id": "painel-vendas", "type": "text/html", "title": "Painel de vendas", "content": dashboard("#c96a47", "#faf9f5")})),
+                        call("u3", serde_json::json!({"id": "fluxo-aprovacao", "type": "image/svg+xml", "title": "Fluxo de aprovação", "content": drawing})),
+                        call("u4", serde_json::json!({"id": "resumo-trimestre", "type": "text/markdown", "title": "Resumo do trimestre", "content": report})),
+                    ],
+                ));
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![result("u2"), result("u3"), result("u4")],
+                ));
+                conversation.refresh_title();
+                app.current = Some(conversation);
+                // "artefatos" mostra o painel; "artefatos-svg" e "artefatos-md",
+                // os outros dois tipos.
+                let shown = match std::env::var("GLM_DESKTOP_PREVIA").as_deref() {
+                    Ok("artefatos-svg") => "fluxo-aprovacao",
+                    Ok("artefatos-md") => "resumo-trimestre",
+                    _ => "painel-vendas",
+                };
+                app.artifact_open = Some(shown.to_string());
+                app.browser_open = true;
+                app.scroll_to_bottom = false;
+            }
             Ok("config") => {
                 // Mostra a janela com uma chave de exemplo, nunca a chave de verdade.
                 app.open_settings();
@@ -828,6 +1010,8 @@ impl App {
         }
         // O que não deu para desfazer depende dos arquivos de cada conversa.
         self.blocked_changes.clear();
+        // A pré-visualização era de um artefato da conversa anterior.
+        self.artifact_open = None;
         self.scroll_to_bottom = false;
     }
 
@@ -1150,6 +1334,23 @@ impl App {
                 let summary = tools::summarize(&name, &input);
                 // A linha de uma delegação acompanha o auxiliar passo a passo.
                 let delegated = name == helper::TOOL;
+                // Artefato: a linha diz se cria ou atualiza, conforme o que a
+                // conversa já tem.
+                self.refresh_artifacts();
+                let summary = if name == artifacts::TOOL {
+                    match artifacts::parse(&id, &input).ok() {
+                        Some(created) => {
+                            let first = !self
+                                .artifacts
+                                .iter()
+                                .any(|artifact| artifact.id == created.id);
+                            chat_view::artifact_summary(&input, first)
+                        }
+                        None => summary,
+                    }
+                } else {
+                    summary
+                };
                 self.live.push(Item::Tool {
                     id,
                     name,
@@ -1185,7 +1386,24 @@ impl App {
                 output,
                 is_error,
                 change,
-            } => chat_view::finish_tool(&mut self.live, &id, &output, is_error, change),
+            } => {
+                chat_view::finish_tool(&mut self.live, &id, &output, is_error, change);
+                // Artefato criado: entra na lista da conversa e abre na
+                // pré-visualização ao lado.
+                let running_here = self.run_on.is_some()
+                    && self.run_on.as_deref() == self.current.as_ref().map(|c| c.id.as_str());
+                if !is_error && running_here {
+                    let created = chat_view::tool_input(&self.live, &id, artifacts::TOOL)
+                        .and_then(|input| artifacts::parse(&id, &input).ok());
+                    if let Some(created) = created {
+                        let shown = created.id.clone();
+                        artifacts::add(&mut self.artifacts, &created, &id);
+                        self.artifact_open = Some(shown.clone());
+                        self.artifact_version.remove(&shown);
+                        self.browser_open = true;
+                    }
+                }
+            }
             Event::ApprovalRequested { id, summary, .. } => {
                 self.pending.push(Pending::Approval { id, summary });
                 self.scroll_to_bottom = true;
@@ -1208,6 +1426,12 @@ impl App {
                 // Depois de um erro não manda o que estava na fila: o usuário
                 // decide se quer tentar de novo.
                 self.send_queued = false;
+                // O que a execução criou até aqui não entrou na conversa: a
+                // lista de artefatos volta a sair do histórico.
+                self.artifacts_from = (String::new(), usize::MAX);
+                if self.artifact_open.is_some() {
+                    self.refresh_artifacts();
+                }
                 // Quando o erro é de tamanho, diz o que fazer, sem esconder o
                 // que o servidor informou.
                 self.banner = Some((
@@ -1239,6 +1463,9 @@ impl App {
             }
             self.refresh_list();
             self.queued.clear();
+            // Os artefatos mostrados até aqui eram da outra conversa.
+            self.artifacts_from = (String::new(), usize::MAX);
+            self.refresh_artifacts();
             return;
         }
         if let Some(current) = &mut self.current {
@@ -1408,8 +1635,11 @@ impl eframe::App for App {
         self.tick_local(ctx);
         self.tick_other(ctx);
         // O navegador embutido só trabalha nesta thread.
+        self.refresh_artifacts();
         #[cfg(windows)]
         self.tick_browser(ctx);
+        #[cfg(windows)]
+        self.tick_preview(ctx);
         #[cfg(not(windows))]
         while let Ok((_, reply)) = self.browser_rx.try_recv() {
             let _ = reply.send(Err(

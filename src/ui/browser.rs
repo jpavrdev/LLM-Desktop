@@ -5,7 +5,9 @@
 //! Por isso tudo aqui avança em `tick`, chamado a cada ciclo, e as respostas
 //! chegam por callbacks que pedem um novo quadro. Nada bloqueia a thread.
 
+use super::preview::State as PreviewState;
 use super::{icons, theme, App};
+use crate::artifacts::Kind;
 use crate::browser::{self, Command, Envelope, Reply};
 use egui::{pos2, vec2, CursorIcon, Key, Rect, Sense, Stroke, StrokeKind, Ui};
 use std::cell::RefCell;
@@ -671,11 +673,13 @@ p{font-size:13.5px;line-height:1.5;color:#73726c;margin:0;text-align:center}
 </body></html>"#;
 
 impl App {
-    /// O painel do navegador, à direita da conversa. Devolve o retângulo, em
-    /// pontos, onde a página fica (o WebView2 é desenhado por cima).
+    /// O painel da direita: a pré-visualização de um artefato ou o navegador,
+    /// cada um com a sua barra. Devolve o retângulo, em pontos, onde a página
+    /// fica (o WebView2 é desenhado por cima).
     pub(super) fn browser_pane(&mut self, ui: &mut Ui) -> Option<Rect> {
         let width = (ui.available_width() * 0.46).clamp(380.0, 920.0);
         let mut viewport = None;
+        let previewing = self.artifact_open.is_some();
         egui::Panel::right("navegador")
             .exact_size(width)
             .resizable(false)
@@ -685,7 +689,11 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(10, 8)),
             )
             .show(ui, |ui| {
-                self.browser_toolbar(ui);
+                if previewing {
+                    self.artifact_toolbar(ui);
+                } else {
+                    self.browser_toolbar(ui);
+                }
                 ui.add_space(6.0);
                 let (rect, _) = ui.allocate_exact_size(
                     vec2(ui.available_width(), ui.available_height()),
@@ -697,24 +705,41 @@ impl App {
                     Stroke::new(1.0, theme::BORDER),
                     StrokeKind::Inside,
                 );
-                if let Some(view) = &self.browser_view {
+                if previewing {
+                    match self.open_version() {
+                        // Documento em Markdown: o aplicativo mesmo o desenha,
+                        // com o renderizador da conversa.
+                        Some((version, mark)) if version.kind == Kind::Markdown => {
+                            self.artifact_document(ui, rect, version, mark);
+                        }
+                        _ => {
+                            match self
+                                .preview
+                                .as_ref()
+                                .map(|preview| (preview.state(), preview.refused()))
+                            {
+                                Some((PreviewState::Starting, _)) => {
+                                    pane_message(ui, rect, "Abrindo a pré-visualização…", None)
+                                }
+                                Some((PreviewState::Failed(message), _)) => pane_message(
+                                    ui,
+                                    rect,
+                                    "A pré-visualização não abriu.",
+                                    Some(message),
+                                ),
+                                Some((PreviewState::Ready, Some(message))) => pane_message(
+                                    ui,
+                                    rect,
+                                    "Este artefato não pôde ser mostrado.",
+                                    Some(message),
+                                ),
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if let Some(view) = &self.browser_view {
                     if let State::Failed(message) = view.state() {
-                        let top = pos2(rect.center().x, rect.top() + 36.0);
-                        let painter = ui.painter();
-                        painter.text(
-                            top,
-                            egui::Align2::CENTER_TOP,
-                            "O navegador embutido não abriu.",
-                            egui::FontId::proportional(15.0),
-                            theme::ERROR,
-                        );
-                        painter.text(
-                            top + vec2(0.0, 26.0),
-                            egui::Align2::CENTER_TOP,
-                            message,
-                            egui::FontId::proportional(13.0),
-                            theme::MUTED,
-                        );
+                        pane_message(ui, rect, "O navegador embutido não abriu.", Some(message));
                     }
                 }
                 viewport = Some(rect);
@@ -844,11 +869,18 @@ impl App {
     }
 
     pub(super) fn toggle_browser(&mut self, ctx: &egui::Context) {
-        self.browser_open = !self.browser_open;
-        self.ensure_browser(ctx);
+        if self.browser_open && self.artifact_open.take().is_some() {
+            // O painel está mostrando um artefato: o globo volta ao navegador.
+        } else {
+            self.browser_open = !self.browser_open;
+            self.artifact_open = None;
+        }
+        if self.browser_open {
+            self.ensure_browser(ctx);
+        }
     }
 
-    /// Cria o navegador na primeira vez que o painel abre.
+    /// Cria o navegador na primeira vez que o painel mostra ele.
     pub(super) fn ensure_browser(&mut self, ctx: &egui::Context) {
         if self.browser_view.is_none() {
             if let Some(window) = self.window {
@@ -862,9 +894,14 @@ impl App {
     pub(super) fn tick_browser(&mut self, ctx: &egui::Context) {
         while let Ok(envelope) = self.browser_rx.try_recv() {
             self.browser_queue.push_back(envelope);
+            // O assistente está navegando: o painel mostra o navegador, e não
+            // um artefato que por acaso estava aberto.
+            self.artifact_open = None;
             self.browser_open = true;
         }
-        if self.browser_open {
+        // O navegador só é criado quando é ele que o painel mostra. Com um
+        // artefato na frente, ficaria ocioso e gastando memória à toa.
+        if self.browser_open && self.artifact_open.is_none() {
             self.ensure_browser(ctx);
         }
         if let Some(view) = &mut self.browser_view {
@@ -872,15 +909,17 @@ impl App {
         }
     }
 
-    /// Ajusta a página ao retângulo reservado para ela.
+    /// Ajusta a página ao retângulo reservado para ela. Com um artefato no
+    /// painel, a página fica escondida.
     pub(super) fn place_browser(&mut self, viewport: Option<Rect>, scale: f32) {
-        let rect = if self.browser_open {
+        let shown = self.browser_open && self.artifact_open.is_none();
+        let rect = if shown {
             viewport.unwrap_or(Rect::NOTHING)
         } else {
             Rect::NOTHING
         };
         if let Some(view) = &mut self.browser_view {
-            view.place(rect, scale, self.browser_open);
+            view.place(rect, scale, shown);
         }
     }
 
@@ -920,8 +959,35 @@ pub fn focus_window(window: Option<isize>, only_if_foreground: bool) {
     }
 }
 
+/// Aviso no alto do retângulo do painel, para quando a página não pôde ser
+/// mostrada.
+fn pane_message(ui: &mut Ui, rect: Rect, title: &str, message: Option<&str>) {
+    let top = pos2(rect.center().x, rect.top() + 36.0);
+    let painter = ui.painter();
+    painter.text(
+        top,
+        egui::Align2::CENTER_TOP,
+        title,
+        egui::FontId::proportional(15.0),
+        if message.is_some() {
+            theme::ERROR
+        } else {
+            theme::MUTED
+        },
+    );
+    if let Some(message) = message {
+        painter.text(
+            top + vec2(0.0, 26.0),
+            egui::Align2::CENTER_TOP,
+            message,
+            egui::FontId::proportional(13.0),
+            theme::MUTED,
+        );
+    }
+}
+
 /// Botão quadrado de ícone da barra do navegador; apagado quando não tem efeito.
-fn nav_button(
+pub(super) fn nav_button(
     ui: &mut Ui,
     enabled: bool,
     icon: impl Fn(&egui::Painter, egui::Pos2, egui::Color32),

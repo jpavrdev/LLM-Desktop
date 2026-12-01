@@ -65,6 +65,8 @@ impl App {
         // Por último, para já saber o retângulo que a interface deixou livre.
         #[cfg(windows)]
         self.place_browser(browser_viewport, ui.ctx().pixels_per_point());
+        #[cfg(windows)]
+        self.place_preview(browser_viewport, ui.ctx().pixels_per_point());
         let _ = browser_viewport;
     }
 
@@ -152,8 +154,12 @@ impl App {
                     );
                 }
                 icons::globe(right.painter(), globe_rect.center(), theme::TEXT_2);
+                // Com um artefato no painel, o globo não fecha: troca pelo navegador.
+                let showing_artifact = self.artifact_open.is_some();
                 let globe_response = globe_response
-                    .on_hover_text(if self.browser_open {
+                    .on_hover_text(if showing_artifact {
+                        "Voltar ao navegador"
+                    } else if self.browser_open {
                         "Fechar o navegador"
                     } else {
                         "Abrir o navegador"
@@ -600,6 +606,7 @@ impl App {
                     match action {
                         chat_view::Action::Undo(id) => self.undo_change(&id, false),
                         chat_view::Action::Restore(id) => self.undo_change(&id, true),
+                        chat_view::Action::ShowArtifact(id) => self.show_artifact(&id),
                     }
                 }
                 for action in actions {
