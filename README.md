@@ -17,6 +17,8 @@ interface e o conjunto de recursos foram inspirados no Claude Desktop.
 - segue skills no formato do Claude (uma pasta com um `SKILL.md`)
 - passa tarefas de leitura a auxiliares: até três trabalham ao mesmo tempo, sem ver a conversa, e
   devolvem só o resultado
+- guarda cópia de cada arquivo que o assistente cria ou altera: a conversa mostra a diferença,
+  linha a linha, e cada alteração tem um botão para desfazer
 - abre um navegador ao lado da conversa, em que o assistente abre sites, lê páginas, clica
   em links e preenche formulários
 - mostra o uso do plano da Z.ai: limites da janela de 5 horas e da semana, quando reiniciam
@@ -129,6 +131,28 @@ Limites: até três auxiliares ao mesmo tempo, até 12 por resposta e 25 rodadas
 cada um. Cada auxiliar é uma conversa inteira com o modelo, então gasta tokens como uma. Use para
 leituras grandes, não para abrir um ou dois arquivos. Auxiliares usam o mesmo modelo do
 assistente e só existem com o conjunto completo de ferramentas.
+
+### Desfazer alterações
+
+Cada arquivo que o assistente cria ou edita ganha uma linha na conversa, com um botão "Desfazer"
+à direita. Ao abrir a linha, você vê o arquivo, quantas linhas entraram e saíram e a diferença
+linha a linha: em verde o que entrou, em vermelho o que saiu.
+
+Desfazer devolve o arquivo ao que era antes daquela alteração. Se o arquivo foi criado pelo
+assistente, ele é apagado, junto com as pastas que a criação tinha feito. Várias edições no mesmo
+arquivo se desfazem de trás para frente, uma linha de cada vez.
+
+Só dá para desfazer se o arquivo ainda estiver como o assistente o deixou. Se ele mudou depois,
+por você, por um comando ou por outra edição, o programa não desfaz, para não apagar o que veio
+depois, e diz o motivo. Aí a linha passa a oferecer "Restaurar", que grava a versão anterior por
+cima do que há agora. Enquanto o assistente está trabalhando, o botão não aparece.
+
+Antes de cada gravação, o programa copia para `%APPDATA%\glm-desktop\changes\` as duas versões do
+arquivo, a de antes e a de depois. As cópias de uma conversa saem quando a conversa é apagada. Se
+as cópias passarem de 512 MB no total, as mais antigas saem na próxima vez que o programa abrir.
+
+Arquivo alterado por um comando que o assistente rodou, como um script que reescreve arquivos,
+não tem cópia. Para isso, só um controle de versão na pasta.
 
 ### Limite de contexto
 
@@ -307,11 +331,14 @@ e a descrição entram no prompt; o resto é carregado quando o modelo chama `lo
 |---|---|
 | `%APPDATA%\glm-desktop\config.json` | chave da API da Z.ai, chaves dos outros serviços, endereço, modelo, nível do raciocínio, pasta de trabalho, modelos adicionados e o que está em uso |
 | `%APPDATA%\glm-desktop\conversations\` | uma conversa por arquivo JSON |
+| `%APPDATA%\glm-desktop\changes\` | cópias dos arquivos que o assistente criou ou alterou, para mostrar a diferença e desfazer |
 | `%APPDATA%\glm-desktop\skills\` | skills do usuário |
 | `%APPDATA%\glm-desktop\browser\` | logins e cookies dos sites visitados |
 | `%USERPROFILE%\.ollama\models\` | os modelos baixados pelo Ollama |
 
-As chaves ficam em texto puro no `config.json`. Não compartilhe esse arquivo.
+As chaves ficam em texto puro no `config.json`. Não compartilhe esse arquivo. As cópias em
+`changes\` têm o conteúdo dos arquivos alterados: se o assistente editar um arquivo de senhas, uma
+cópia fica lá até a conversa ser apagada.
 
 As mensagens, o conteúdo dos arquivos lidos e o texto das páginas visitadas vão para quem
 executa o modelo: a Z.ai, por padrão. Com um modelo local, elas ficam no computador e vão só
@@ -331,6 +358,7 @@ src/
   sse.rs        leitor do formato de streaming
   browser.rs    comandos do navegador e os scripts que agem na página
   tools.rs      ferramentas de arquivo, comando e navegador
+  changes.rs    cópia dos arquivos alterados, para ver a diferença e desfazer
   helper.rs     auxiliares a quem o assistente passa tarefas de leitura
   fetch.rs      leitura de páginas da web sem o navegador embutido
   usage.rs      limites e consumo do plano
@@ -385,8 +413,10 @@ existe, para conferir que cada um recusa e o programa avisa; não gasta nada.
 - não tem conector MCP nem pré-visualização de artefatos
 - o programa não baixa nem roda modelos por conta própria: precisa de um servidor local
 - não compacta conversas longas. Perto do limite do modelo, só avisa
+- desfazer cobre só o que o assistente grava com as ferramentas de arquivo. O que um comando roda
+  por ele mudar não tem cópia
 - modelos locais pequenos erram bastante. Só o Ollama com os modelos Qwen 2.5 de 0,5B e 1,5B
   foi testado
 - dos outros serviços de IA, só foi conferido o endereço e a recusa de chave inválida. Não
   houve conversa de verdade com eles
-- a interface quase não tem teste automático: só o hover e o clique dos itens de menu, dos botões de texto, da lista de conversas e das linhas de auxiliares
+- a interface quase não tem teste automático: só o hover e o clique dos itens de menu, dos botões de texto, da lista de conversas, das linhas de auxiliares e do botão de desfazer

@@ -16,6 +16,7 @@ mod usage_view;
 
 use crate::agent::{self, Event, Request};
 use crate::api::Client;
+use crate::changes;
 use crate::config::{self, Config, Source, ToolsMode};
 use crate::context;
 use crate::helper;
@@ -94,6 +95,13 @@ pub struct App {
     /// Conversa cuja exclusão está sendo confirmada na janela "Excluir conversa?".
     pub confirm_delete: Option<String>,
 
+    /// A diferença de cada alteração que o assistente fez nos arquivos da
+    /// conversa aberta, calculada quando a linha abre.
+    pub diffs: changes::DiffCache,
+    /// Alterações cujo arquivo mudou depois delas: nelas só resta restaurar a
+    /// versão anterior.
+    pub blocked_changes: HashSet<String>,
+
     /// Se o campo de mensagem estava com o foco no quadro anterior; só então o
     /// Enter envia (senão ele seria do campo que tem o foco, como o endereço).
     pub message_focused: bool,
@@ -170,6 +178,14 @@ impl App {
         let skills = skills::load_all(&app_dir);
         let store = Store::new(&app_dir).ok();
         let conversations = store.as_ref().map(Store::list).unwrap_or_default();
+        // As cópias dos arquivos alterados: saem as de conversas que já não
+        // existem e, no total, as mais antigas além do limite. Só com a pasta
+        // de conversas aberta: sem ela, toda cópia pareceria de conversa que
+        // sumiu.
+        if store.is_some() {
+            let ids: Vec<String> = conversations.iter().map(|meta| meta.id.clone()).collect();
+            let _ = changes::tidy(&app_dir.join("changes"), &ids);
+        }
         let cfg = Config::load();
         let ready = config::is_ready(&cfg);
         let has_local_models = !cfg.other_models.is_empty();
@@ -249,6 +265,8 @@ impl App {
             engine: agent::Engine::new(),
             rx: None,
             always_allow: Arc::new(Mutex::new(HashSet::new())),
+            diffs: changes::DiffCache::new(),
+            blocked_changes: HashSet::new(),
             live: Vec::new(),
             pending: Vec::new(),
             banner: if ready {
@@ -399,6 +417,7 @@ impl App {
                     usage: None,
                     thinking_ms: Some(8_400),
                     helper_traces: Vec::new(),
+                    file_changes: Vec::new(),
                 };
                 let mut conversation = Conversation::new();
                 conversation.messages.push(turn(
@@ -458,6 +477,7 @@ impl App {
                     usage: None,
                     thinking_ms: None,
                     helper_traces: Vec::new(),
+                    file_changes: Vec::new(),
                 });
                 conversation.messages.push(Turn {
                     role: Role::Assistant,
@@ -474,6 +494,7 @@ impl App {
                     }),
                     thinking_ms: None,
                     helper_traces: Vec::new(),
+                    file_changes: Vec::new(),
                 });
                 conversation.refresh_title();
                 app.current = Some(conversation);
@@ -488,6 +509,7 @@ impl App {
                     usage: None,
                     thinking_ms: None,
                     helper_traces,
+                    file_changes: Vec::new(),
                 };
                 let task = |id: &str, text: &str| Block::ToolUse {
                     id: id.to_string(),
@@ -583,12 +605,167 @@ impl App {
                         elapsed_ms: None,
                         tokens: None,
                     }),
+                    change: None,
                 };
                 app.live = vec![
                     running("h3", "Pesquise na web notícias sobre a abertura da loja oeste em fevereiro e resuma data, endereço e o que os sites dizem.", vec![step("Ler a página noticiasilocal.com.br/economia/loja-oeste", false), step("Ler a página portaldavila.com.br/loja-oeste-abre-em-fevereiro", true)]),
                     running("h4", "Veja no site da empresa a página da loja oeste e traga horário de funcionamento e serviços.", vec![]),
                 ];
                 app.scroll_to_bottom = true;
+            }
+            // Desfazer alterações, sem gastar tokens: uma conversa em que o
+            // assistente gravou e editou arquivos, com cópias de verdade. Ficam
+            // na pasta de cópias desta conversa de mentira, e saem na próxima
+            // abertura, porque a conversa nunca é salva.
+            Ok("alteracoes") => {
+                let mut conversation = Conversation::new();
+                let folder = app
+                    .changes_dir(&conversation.id)
+                    .expect("id de conversa recém-criado");
+                // O registro lê do disco a versão de antes: arquivos de mentira
+                // numa pasta temporária.
+                let scratch =
+                    std::env::temp_dir().join(format!("glm-desktop-previa-{}", model::new_id()));
+                std::fs::create_dir_all(&scratch).unwrap();
+                let fixed =
+                    "def soma(a, b):\n    return a + b\n\n\ndef dobro(x):\n    return x * 2\n";
+                let notes = |extra: &str| {
+                    format!("# Notas\n\n- comprar pão\n- ligar para o banco\n{extra}")
+                };
+                let saved = |name: &str, before: &str, after: &str| {
+                    std::fs::write(scratch.join(name), before).unwrap();
+                    changes::record(
+                        Some(&folder),
+                        &scratch.join(name),
+                        after.as_bytes(),
+                        Vec::new(),
+                    )
+                    .unwrap()
+                    .unwrap()
+                };
+                let created = changes::record(
+                    Some(&folder),
+                    &scratch.join("soma.py"),
+                    fixed.as_bytes(),
+                    vec![],
+                )
+                .unwrap()
+                .unwrap();
+                let edited = saved(
+                    "soma-antes.py",
+                    "def soma(a, b):\n    return a - b\n",
+                    fixed,
+                );
+                let added = saved(
+                    "notas-antes.md",
+                    &notes(""),
+                    &notes("- pagar a conta de luz\n"),
+                );
+                // Os arquivos de mentira já cumpriram o papel: as cópias ficaram.
+                let _ = std::fs::remove_dir_all(&scratch);
+                let at = |mut change: model::FileChange, id: &str, path: &str, undone: bool| {
+                    change.tool_use_id = id.to_string();
+                    change.path = path.to_string();
+                    change.undone = undone;
+                    change
+                };
+                let turn = |role, content, file_changes| Turn {
+                    role,
+                    content,
+                    attachments: Vec::new(),
+                    usage: None,
+                    thinking_ms: None,
+                    helper_traces: Vec::new(),
+                    file_changes,
+                };
+                let call = |id: &str, name: &str, input: serde_json::Value| Block::ToolUse {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    input,
+                };
+                let result = |id: &str, content: &str| Block::ToolResult {
+                    tool_use_id: id.to_string(),
+                    content: content.to_string(),
+                    is_error: false,
+                };
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![Block::Text {
+                        text: "Corrija o script soma.py: a soma está subtraindo e o dobro está \
+                               somando."
+                            .to_string(),
+                    }],
+                    Vec::new(),
+                ));
+                conversation.messages.push(turn(
+                    Role::Assistant,
+                    vec![
+                        call("u1", "write_file", serde_json::json!({"path": "soma.py", "content": fixed})),
+                        call("u2", "edit_file", serde_json::json!({"path": "soma.py", "old_string": "def soma(a, b):\n    return a - b", "new_string": "def soma(a, b):\n    return a + b"})),
+                    ],
+                    Vec::new(),
+                ));
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![
+                        result("u1", "Arquivo criado `soma.py` (62 caracteres)."),
+                        result("u2", "Arquivo `soma.py` atualizado."),
+                    ],
+                    vec![
+                        at(
+                            created,
+                            "u1",
+                            r"C:\Users\ana\projetos\calculadora\soma.py",
+                            false,
+                        ),
+                        at(
+                            edited,
+                            "u2",
+                            r"C:\Users\ana\projetos\calculadora\soma.py",
+                            false,
+                        ),
+                    ],
+                ));
+                conversation.messages.push(turn(
+                    Role::Assistant,
+                    vec![Block::Text {
+                        text: "Corrigi as duas funções em `soma.py`: `soma` agora soma e `dobro` \
+                               multiplica por dois. Rodei os testes e passaram."
+                            .to_string(),
+                    }],
+                    Vec::new(),
+                ));
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![Block::Text {
+                        text: "Agora acrescente “pagar a conta de luz” nas minhas notas."
+                            .to_string(),
+                    }],
+                    Vec::new(),
+                ));
+                conversation.messages.push(turn(
+                    Role::Assistant,
+                    vec![call(
+                        "u3",
+                        "edit_file",
+                        serde_json::json!({"path": "notas.md"}),
+                    )],
+                    Vec::new(),
+                ));
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![result("u3", "Arquivo `notas.md` atualizado.")],
+                    vec![at(added, "u3", r"C:\Users\ana\Documentos\notas.md", false)],
+                ));
+                conversation.refresh_title();
+                app.current = Some(conversation);
+                // Na segunda edição, o arquivo mudou depois: só resta restaurar.
+                let blocked = app
+                    .current
+                    .as_ref()
+                    .map(|conversation| conversation.messages[2].file_changes[1].id.clone())
+                    .unwrap_or_default();
+                app.blocked_changes.insert(blocked);
             }
             Ok("modelo" | "nivel" | "modo" | "ignorar") => {
                 let which = std::env::var("GLM_DESKTOP_PREVIA").unwrap_or_default();
@@ -649,6 +826,8 @@ impl App {
         if let Ok(mut set) = self.always_allow.lock() {
             set.clear();
         }
+        // O que não deu para desfazer depende dos arquivos de cada conversa.
+        self.blocked_changes.clear();
         self.scroll_to_bottom = false;
     }
 
@@ -656,11 +835,45 @@ impl App {
         if let Some(store) = &self.store {
             let _ = store.delete(id);
         }
+        // As cópias dos arquivos que o assistente alterou nesta conversa não
+        // servem mais para nada.
+        if let Some(folder) = self.changes_dir(id) {
+            let _ = std::fs::remove_dir_all(folder);
+        }
         if self.current.as_ref().map(|c| c.id.as_str()) == Some(id) {
             self.leave_current();
             self.current = None;
         }
         self.refresh_list();
+    }
+
+    /// A pasta das cópias dos arquivos alterados numa conversa.
+    fn changes_dir(&self, conversation: &str) -> Option<PathBuf> {
+        changes::dir_for(&self.app_dir.join("changes"), conversation)
+    }
+
+    /// Devolve uma alteração do assistente ao que era antes. Com `force`,
+    /// grava a versão anterior mesmo que o arquivo tenha mudado depois (o
+    /// usuário já viu o aviso e pediu isso).
+    fn undo_change(&mut self, id: &str, force: bool) {
+        let Some(conversation) = self.current.as_mut() else {
+            return;
+        };
+        let root = self.app_dir.join("changes");
+        let outcome = changes::undo_in(conversation, &root, id, force);
+        match outcome {
+            changes::Undone::Done(message) => {
+                self.blocked_changes.remove(id);
+                self.save_current();
+                self.banner = Some((message, false));
+            }
+            changes::Undone::ChangedAfter => {
+                // A linha passa a oferecer só restaurar a versão anterior.
+                self.blocked_changes.insert(id.to_string());
+                self.banner = Some((changes::CHANGED_AFTER.to_string(), true));
+            }
+            changes::Undone::Failed(message) => self.banner = Some((message, true)),
+        }
     }
 
     /// Fixa ou desfaz a fixação de uma conversa. As fixadas ficam no topo da
@@ -778,6 +991,9 @@ impl App {
             skills: self.skills.clone(),
             browser: Some(self.browser.clone()),
             mode: self.mode,
+            // Cada gravação deixa cópia das duas versões, para o usuário
+            // desfazer.
+            changes: self.changes_dir(&current.id),
         };
         self.engine = agent::Engine::new();
         agent::spawn(Request {
@@ -859,8 +1075,15 @@ impl App {
         let Some(current) = self.current.as_mut() else {
             return;
         };
+        // O que o usuário desfez e o modelo ainda não sabe vai com esta
+        // mensagem, sem aparecer na conversa.
+        let notices = changes::notices(current);
 
-        let mut content = vec![Block::Text { text }];
+        let mut content: Vec<Block> = notices
+            .into_iter()
+            .map(|text| Block::Text { text })
+            .collect();
+        content.push(Block::Text { text });
         let mut names = Vec::new();
         for path in std::mem::take(&mut self.attachments) {
             let name = path
@@ -883,6 +1106,7 @@ impl App {
             usage: None,
             thinking_ms: None,
             helper_traces: Vec::new(),
+            file_changes: Vec::new(),
         });
         if first {
             current.refresh_title();
@@ -934,6 +1158,7 @@ impl App {
                     output: None,
                     is_error: false,
                     helper: delegated.then(HelperView::default),
+                    change: None,
                 });
                 self.scroll_to_bottom = true;
             }
@@ -959,7 +1184,8 @@ impl App {
                 id,
                 output,
                 is_error,
-            } => chat_view::finish_tool(&mut self.live, &id, &output, is_error),
+                change,
+            } => chat_view::finish_tool(&mut self.live, &id, &output, is_error, change),
             Event::ApprovalRequested { id, summary, .. } => {
                 self.pending.push(Pending::Approval { id, summary });
                 self.scroll_to_bottom = true;

@@ -548,38 +548,47 @@ impl App {
                 let jump = self.scroll_to_bottom;
 
                 let mut actions = Vec::new();
-                egui::ScrollArea::vertical()
-                    .id_salt("conversa")
-                    .auto_shrink([false; 2])
-                    .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
-                    .show(ui, |ui| {
-                        let area = ui.max_rect();
-                        let width = (area.width() - 32.0).min(COLUMN);
-                        let left = area.left() + (area.width() - width) * 0.5;
-                        let mut col = ui.new_child(
-                            UiBuilder::new()
-                                .id_salt("coluna")
-                                .max_rect(Rect::from_min_max(
-                                    pos2(left, ui.cursor().top()),
-                                    pos2(left + width, area.bottom()),
-                                ))
-                                .layout(Layout::top_down(Align::Min)),
-                        );
-                        col.add_space(20.0);
-                        if items.is_empty() && self.live.is_empty() && pending.is_empty() {
-                            ui_placeholder(&mut col);
-                        }
-                        chat_view::render(&mut col, &items);
-                        if waiting {
-                            chat_view::thinking_row(&mut col, elapsed);
-                        }
-                        actions = chat_view::render_pending(&mut col, &pending);
-                        col.add_space(12.0);
-                        ui.allocate_rect(col.min_rect(), Sense::hover());
-                        if jump {
-                            ui.scroll_to_cursor(Some(Align::Max));
-                        }
-                    });
+                // O que o usuário pediu dentro da conversa (desfazer alterações).
+                let mut undo = Vec::new();
+                {
+                    let mut view = chat_view::View {
+                        diffs: &mut self.diffs,
+                        blocked: &self.blocked_changes,
+                        busy,
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt("conversa")
+                        .auto_shrink([false; 2])
+                        .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
+                        .show(ui, |ui| {
+                            let area = ui.max_rect();
+                            let width = (area.width() - 32.0).min(COLUMN);
+                            let left = area.left() + (area.width() - width) * 0.5;
+                            let mut col = ui.new_child(
+                                UiBuilder::new()
+                                    .id_salt("coluna")
+                                    .max_rect(Rect::from_min_max(
+                                        pos2(left, ui.cursor().top()),
+                                        pos2(left + width, area.bottom()),
+                                    ))
+                                    .layout(Layout::top_down(Align::Min)),
+                            );
+                            col.add_space(20.0);
+                            if items.is_empty() && self.live.is_empty() && pending.is_empty() {
+                                ui_placeholder(&mut col);
+                            }
+                            undo = chat_view::render(&mut col, &items, &mut view);
+                            if waiting {
+                                chat_view::thinking_row(&mut col, elapsed);
+                            }
+                            actions = chat_view::render_pending(&mut col, &pending);
+                            col.add_space(12.0);
+                            ui.allocate_rect(col.min_rect(), Sense::hover());
+                            if jump {
+                                ui.scroll_to_cursor(Some(Align::Max));
+                            }
+                        });
+                }
 
                 // Enquanto mostra "Pensando", o cronômetro precisa ser redesenhado.
                 if waiting {
@@ -587,6 +596,12 @@ impl App {
                         .request_repaint_after(std::time::Duration::from_millis(250));
                 }
 
+                for action in undo {
+                    match action {
+                        chat_view::Action::Undo(id) => self.undo_change(&id, false),
+                        chat_view::Action::Restore(id) => self.undo_change(&id, true),
+                    }
+                }
                 for action in actions {
                     let (id, answer) = match action {
                         chat_view::PendingAction::Allow(id) => (id, "allow"),
@@ -605,8 +620,14 @@ impl App {
     /// Itens já salvos da conversa atual seguidos dos itens em andamento.
     fn conversation_items(&mut self) -> Vec<chat_view::Item> {
         let Some(current) = &self.current else {
+            // Sem conversa aberta, não há cópias a ler.
+            self.diffs.watch(None);
             return Vec::new();
         };
+        // As cópias são as da conversa aberta: trocando de conversa, as
+        // diferenças já calculadas não servem.
+        let folder = self.changes_dir(&current.id);
+        self.diffs.watch(folder);
         let mut items = chat_view::items_from_history(&current.messages);
         items.extend(self.live.iter().cloned());
         items

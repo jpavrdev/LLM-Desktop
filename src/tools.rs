@@ -24,6 +24,18 @@ pub struct ToolContext {
     pub browser: Option<crate::browser::Handle>,
     /// Quanto o assistente decide sozinho antes de agir.
     pub mode: crate::agent::PermissionMode,
+    /// Pasta das cópias dos arquivos alterados, para o usuário ver a diferença
+    /// e desfazer (ver `changes`). Vazia, as gravações não deixam registro.
+    pub changes: Option<PathBuf>,
+}
+
+/// O que deu uma chamada de ferramenta.
+#[derive(Debug, Clone)]
+pub struct Ran {
+    pub output: String,
+    /// Quando a ferramenta alterou um arquivo e há pasta de cópias: a alteração,
+    /// para ficar registrada na conversa. O `tool_use_id` fica vazio.
+    pub change: Option<crate::model::FileChange>,
 }
 
 /// Comandos que o modo Automático não executa sem perguntar: apagar ou
@@ -487,20 +499,38 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
 /// Executa uma ferramenta. `ask_user` é tratada pelo agente, não aqui. Aqui não
 /// se decide se a chamada podia: isso é feito antes, em `requires_approval`.
 pub fn execute(ctx: &ToolContext, name: &str, input: &Value) -> Result<String, String> {
+    execute_tracked(ctx, name, input).map(|ran| ran.output)
+}
+
+/// O mesmo, dizendo também se a ferramenta alterou algum arquivo.
+pub fn execute_tracked(ctx: &ToolContext, name: &str, input: &Value) -> Result<Ran, String> {
     // O navegador não depende da pasta de trabalho.
     if name.starts_with("browser_") {
-        return crate::browser::run(ctx.browser.as_ref(), name, input);
+        return crate::browser::run(ctx.browser.as_ref(), name, input).map(|output| Ran {
+            output,
+            change: None,
+        });
     }
-    match name {
-        "list_dir" => list_dir(ctx, input),
-        "read_file" => read_file(ctx, input),
-        "write_file" => write_file(ctx, input),
-        "edit_file" => edit_file(ctx, input),
-        "run_command" => run_command(ctx, input),
-        "load_skill" => load_skill(ctx, input),
-        "fetch_page" => crate::fetch::read(input["url"].as_str().unwrap_or("")),
-        other => Err(format!("Ferramenta desconhecida: `{other}`")),
-    }
+    let (output, change) = match name {
+        "read_file" => (read_file(ctx, input)?, None),
+        "write_file" => {
+            let ran = write_file(ctx, input)?;
+            (ran.output, ran.change)
+        }
+        "edit_file" => {
+            let ran = edit_file(ctx, input)?;
+            (ran.output, ran.change)
+        }
+        "list_dir" => (list_dir(ctx, input)?, None),
+        "run_command" => (run_command(ctx, input)?, None),
+        "load_skill" => (load_skill(ctx, input)?, None),
+        "fetch_page" => (
+            crate::fetch::read(input["url"].as_str().unwrap_or(""))?,
+            None,
+        ),
+        other => return Err(format!("Ferramenta desconhecida: `{other}`")),
+    };
+    Ok(Ran { output, change })
 }
 
 fn load_skill(ctx: &ToolContext, input: &Value) -> Result<String, String> {
@@ -534,7 +564,7 @@ fn workspace_root(ctx: &ToolContext) -> Result<PathBuf, String> {
 
 /// Pastas e arquivos que guardam chaves e senhas. Qualquer ferramenta que
 /// queira lê-los ou alterá-los pede aprovação, mesmo no modo Automático.
-const SENSITIVE: [&str; 20] = [
+const SENSITIVE: [&str; 21] = [
     "\\.ssh\\",
     "\\.gnupg\\",
     "\\.aws\\",
@@ -555,6 +585,11 @@ const SENSITIVE: [&str; 20] = [
     "\\credentials",
     "\\glm-desktop\\config.json",
     "\\glm.cmd",
+    // As cópias dos arquivos alterados têm outros nomes, mas podem ter dentro
+    // o conteúdo de qualquer um dos itens de cima (uma edição num `.env`, por
+    // exemplo). Sem isto, ler a cópia seria um jeito de ler o original sem a
+    // confirmação.
+    "\\glm-desktop\\changes\\",
 ];
 
 /// Se o caminho é de um arquivo de chaves ou senhas. A barra no fim faz uma
@@ -750,7 +785,7 @@ fn read_file(ctx: &ToolContext, input: &Value) -> Result<String, String> {
     ))
 }
 
-fn write_file(ctx: &ToolContext, input: &Value) -> Result<String, String> {
+fn write_file(ctx: &ToolContext, input: &Value) -> Result<Ran, String> {
     let path = locate(ctx, input["path"].as_str().unwrap_or(""))?.path;
     if path.is_dir() {
         return Err(format!("`{}` é uma pasta.", display(&path)));
@@ -758,32 +793,70 @@ fn write_file(ctx: &ToolContext, input: &Value) -> Result<String, String> {
     let content = input["content"]
         .as_str()
         .ok_or_else(|| "A chamada precisa do campo `content`.".to_string())?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Não consegui criar a pasta `{}`: {e}", display(parent)))?;
-    }
     let existed = path.exists();
     // O Windows PowerShell 5.1 só lê acentos de scripts .ps1 que começam com BOM.
     let is_ps1 = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("ps1"));
+    let mut bytes = content.as_bytes().to_vec();
     if is_ps1 && !content.starts_with('\u{feff}') {
-        let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(content.as_bytes());
-        std::fs::write(&path, bytes).map_err(|e| format!("Não consegui gravar: {e}"))?;
-    } else {
-        std::fs::write(&path, content).map_err(|e| format!("Não consegui gravar: {e}"))?;
+        bytes.splice(0..0, [0xEF, 0xBB, 0xBF]);
     }
-    Ok(format!(
-        "Arquivo {} `{}` ({} caracteres).",
-        if existed { "atualizado" } else { "criado" },
-        display(&path),
-        content.chars().count()
-    ))
+    let ran = save(ctx, &path, &bytes)?;
+    Ok(Ran {
+        output: format!(
+            "Arquivo {} `{}` ({} caracteres).",
+            if existed { "atualizado" } else { "criado" },
+            display(&path),
+            content.chars().count()
+        ),
+        change: ran.change,
+    })
 }
 
-fn edit_file(ctx: &ToolContext, input: &Value) -> Result<String, String> {
+/// Grava `bytes` em `path`, criando as pastas que faltam. Antes, guarda as
+/// cópias para o usuário ver a diferença e desfazer (ver `changes`); sem
+/// conseguir guardar, não grava.
+fn save(ctx: &ToolContext, path: &Path, bytes: &[u8]) -> Result<Ran, String> {
+    // As pastas que ainda não existem, da mais funda para a mais rasa. Saem
+    // junto se o usuário desfizer a criação do arquivo e ficarem vazias.
+    let mut created_dirs = Vec::new();
+    let mut at = path.parent();
+    while let Some(dir) = at {
+        if dir.exists() {
+            break;
+        }
+        created_dirs.push(dir.to_path_buf());
+        at = dir.parent();
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Não consegui criar a pasta `{}`: {e}", display(parent)))?;
+        }
+    }
+    let change = crate::changes::record(ctx.changes.as_deref(), path, bytes, created_dirs)
+        .map_err(|e| {
+            format!(
+                "Não consegui guardar a cópia de segurança de `{}`: {e}",
+                display(path)
+            )
+        })?;
+    if let Err(e) = std::fs::write(path, bytes) {
+        // A gravação não aconteceu: as cópias não servem para nada.
+        if let Some(change) = &change {
+            crate::changes::discard(ctx.changes.as_deref(), change);
+        }
+        return Err(format!("Não consegui gravar: {e}"));
+    }
+    Ok(Ran {
+        output: String::new(),
+        change,
+    })
+}
+
+fn edit_file(ctx: &ToolContext, input: &Value) -> Result<Ran, String> {
     let path = locate(ctx, input["path"].as_str().unwrap_or(""))?.path;
     if !path.is_file() {
         return Err(format!(
@@ -806,8 +879,11 @@ fn edit_file(ctx: &ToolContext, input: &Value) -> Result<String, String> {
     })?;
     let updated = apply_edit(&text, old, new, replace_all)
         .map_err(|message| format!("{message} em `{}`", display(&path)))?;
-    std::fs::write(&path, updated).map_err(|e| format!("Não consegui gravar: {e}"))?;
-    Ok(format!("Arquivo `{}` atualizado.", display(&path)))
+    let ran = save(ctx, &path, updated.as_bytes())?;
+    Ok(Ran {
+        output: format!("Arquivo `{}` atualizado.", display(&path)),
+        change: ran.change,
+    })
 }
 
 fn apply_edit(text: &str, old: &str, new: &str, replace_all: bool) -> Result<String, String> {
@@ -1081,6 +1157,7 @@ mod tests {
             skills: Vec::new(),
             browser: None,
             mode: crate::agent::PermissionMode::Manual,
+            changes: None,
         }
     }
 
@@ -1148,6 +1225,131 @@ mod tests {
     }
 
     #[test]
+    fn writes_leave_a_copy_to_undo_when_there_is_a_folder() {
+        let root =
+            std::env::temp_dir().join(format!("glm-desktop-copias-{}", crate::model::new_id()));
+        let workspace = root.join("projeto");
+        let copies = root.join("changes/c1");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut ctx = context(workspace.clone());
+        ctx.changes = Some(copies.clone());
+        let tracked =
+            |ctx: &ToolContext, tool: &str, input: Value| execute_tracked(ctx, tool, &input);
+        let copies_count = || std::fs::read_dir(&copies).unwrap().count();
+
+        // Arquivo novo, com pastas no caminho: fica dito quais pastas criou.
+        let created = tracked(
+            &ctx,
+            "write_file",
+            json!({"path": "notas/ideias.txt", "content": "primeira\n"}),
+        )
+        .unwrap();
+        assert!(created.output.contains("criado"), "{}", created.output);
+        let created = created.change.expect("com pasta de cópias, há registro");
+        assert!(created.created && created.tool_use_id.is_empty());
+        assert_eq!(
+            created.created_dirs.len(),
+            1,
+            "só a pasta `notas` era nova: {:?}",
+            created.created_dirs
+        );
+        assert_eq!(copies_count(), 1, "arquivo novo só tem a versão de depois");
+
+        // Edição: guarda a de antes e a de depois.
+        let edited = tracked(
+            &ctx,
+            "edit_file",
+            json!({"path": "notas/ideias.txt", "old_string": "primeira", "new_string": "segunda"}),
+        )
+        .unwrap();
+        let edited = edited.change.expect("edição deixa registro");
+        assert!(!edited.created && edited.created_dirs.is_empty());
+        assert_ne!(edited.id, created.id);
+        assert_eq!(copies_count(), 3);
+        assert_eq!(
+            std::fs::read_to_string(copies.join(format!("{}.before", edited.id))).unwrap(),
+            "primeira\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(copies.join(format!("{}.after", edited.id))).unwrap(),
+            "segunda\n"
+        );
+
+        // Quem só lê não deixa registro.
+        assert!(
+            tracked(&ctx, "read_file", json!({"path": "notas/ideias.txt"}))
+                .unwrap()
+                .change
+                .is_none()
+        );
+        assert!(tracked(&ctx, "list_dir", json!({"path": "notas"}))
+            .unwrap()
+            .change
+            .is_none());
+
+        // Desfazer as duas, de trás para frente: o arquivo some, e as pastas
+        // que a criação tinha feito também.
+        crate::changes::undo(&copies, &edited).unwrap();
+        crate::changes::undo(&copies, &created).unwrap();
+        assert!(
+            !workspace.join("notas").exists(),
+            "as pastas criadas saíram"
+        );
+
+        // Sem pasta de cópias, grava do mesmo jeito e não registra.
+        ctx.changes = None;
+        let plain = tracked(
+            &ctx,
+            "write_file",
+            json!({"path": "solto.txt", "content": "x"}),
+        )
+        .unwrap();
+        assert!(plain.change.is_none());
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("solto.txt")).unwrap(),
+            "x"
+        );
+
+        // Sem conseguir guardar a cópia, não grava: nunca uma edição sem volta.
+        ctx.changes = Some(workspace.join("solto.txt").join("copias"));
+        let failed = tracked(
+            &ctx,
+            "write_file",
+            json!({"path": "solto.txt", "content": "novo"}),
+        )
+        .unwrap_err();
+        assert!(failed.contains("Não consegui guardar a cópia"), "{failed}");
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("solto.txt")).unwrap(),
+            "x",
+            "o arquivo não foi tocado"
+        );
+
+        // Se a gravação falha depois de guardar a cópia (aqui, o arquivo é só
+        // de leitura), a cópia não fica sobrando e o arquivo não muda.
+        ctx.changes = Some(copies.clone());
+        let before = copies_count();
+        let file = workspace.join("solto.txt");
+        let readonly = |readonly| {
+            let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+            permissions.set_readonly(readonly);
+            std::fs::set_permissions(&file, permissions).unwrap();
+        };
+        readonly(true);
+        let failed = tracked(
+            &ctx,
+            "write_file",
+            json!({"path": "solto.txt", "content": "novo"}),
+        )
+        .unwrap_err();
+        readonly(false);
+        assert!(failed.contains("Não consegui gravar"), "{failed}");
+        assert_eq!(copies_count(), before, "{failed}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn flags_what_needs_care_in_a_call() {
         let root =
             std::env::temp_dir().join(format!("glm-desktop-cuidado-{}", crate::model::new_id()));
@@ -1178,6 +1380,19 @@ mod tests {
                 .to_string_lossy(),
         );
         assert!(key_file.sensitive, "{key_file:?}");
+        // As cópias dos arquivos alterados podem ter dentro o conteúdo de um
+        // arquivo de chaves: ler a cópia pede do mesmo jeito.
+        let copy = caution_of(
+            &std::env::temp_dir()
+                .join("AppData")
+                .join("Roaming")
+                .join("glm-desktop")
+                .join("changes")
+                .join("1a2b3c")
+                .join("1a2b3c9f35.before")
+                .to_string_lossy(),
+        );
+        assert!(copy.sensitive, "{copy:?}");
 
         // Leitura de pasta comum fora da pasta de trabalho não pede.
         assert_eq!(

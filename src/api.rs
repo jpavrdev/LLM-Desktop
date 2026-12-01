@@ -470,6 +470,7 @@ mod live_tests {
             usage: None,
             thinking_ms: None,
             helper_traces: Vec::new(),
+            file_changes: Vec::new(),
         }
     }
 

@@ -3,7 +3,7 @@
 
 use crate::api::{Client, StreamEvent};
 use crate::helper;
-use crate::model::{Block, HelperTrace, Role, Turn};
+use crate::model::{Block, FileChange, HelperTrace, Role, Turn};
 use crate::tools::{self, ToolContext};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +37,9 @@ pub enum Event {
         id: String,
         output: String,
         is_error: bool,
+        /// Quando a ferramenta alterou um arquivo: a alteração, para a
+        /// interface já mostrar a diferença e o botão de desfazer.
+        change: Option<FileChange>,
     },
     /// Um auxiliar começou (`output` é `None`) ou terminou de usar uma
     /// ferramenta. `id` é o da chamada de `delegate_task` que o criou.
@@ -425,6 +428,7 @@ fn drive(
                     usage: Some(outcome.usage),
                     thinking_ms: outcome.thinking_ms,
                     helper_traces: Vec::new(),
+                    file_changes: Vec::new(),
                 });
             }
             return (cancelled, None, notice);
@@ -459,11 +463,13 @@ fn drive(
             usage: Some(outcome.usage),
             thinking_ms: outcome.thinking_ms,
             helper_traces: Vec::new(),
+            file_changes: Vec::new(),
         });
 
         // O resultado de cada chamada, na ordem em que foram feitas.
         let mut results: Vec<Option<Block>> = calls.iter().map(|_| None).collect();
         let mut traces: Vec<HelperTrace> = Vec::new();
+        let mut changes: Vec<FileChange> = Vec::new();
         // Se a interface ainda escuta. Quando deixa de escutar, não há o que fazer.
         let mut connected = true;
         let gate = helper::Gate::new();
@@ -619,11 +625,16 @@ fn drive(
                     connected = false;
                     break;
                 }
-                let result = tools::execute(tool_ctx, &name, &input);
-                let (output, is_error) = match result {
-                    Ok(output) => (output, false),
-                    Err(message) => (message, true),
+                let result = tools::execute_tracked(tool_ctx, &name, &input);
+                let (output, is_error, change) = match result {
+                    Ok(ran) => (ran.output, false, ran.change),
+                    Err(message) => (message, true, None),
                 };
+                // O registro da alteração aponta para a chamada que a fez.
+                let change = change.map(|mut change| {
+                    change.tool_use_id = id.clone();
+                    change
+                });
                 if send(
                     tx,
                     egui,
@@ -631,6 +642,7 @@ fn drive(
                         id: id.clone(),
                         output: output.clone(),
                         is_error,
+                        change: change.clone(),
                     },
                 )
                 .is_err()
@@ -638,6 +650,7 @@ fn drive(
                     connected = false;
                     break;
                 }
+                changes.extend(change);
                 results[position] = Some(Block::ToolResult {
                     tool_use_id: id.clone(),
                     content: output,
@@ -674,6 +687,7 @@ fn drive(
                             id: id.clone(),
                             output: outcome.answer.clone(),
                             is_error: outcome.is_error,
+                            change: None,
                         },
                     )
                     .is_ok();
@@ -707,6 +721,7 @@ fn drive(
             usage: None,
             thinking_ms: None,
             helper_traces: traces,
+            file_changes: changes,
         });
 
         if engine.is_cancelled() {
@@ -723,6 +738,7 @@ fn drive(
                 usage: None,
                 thinking_ms: None,
                 helper_traces: Vec::new(),
+                file_changes: Vec::new(),
             });
             return (
                 false,
@@ -961,6 +977,7 @@ mod tests {
             skills: Vec::new(),
             browser: None,
             mode: PermissionMode::Manual,
+            changes: None,
         };
         let ask = |mode, name: &str, input: &Value, always: &Arc<Mutex<HashSet<String>>>| {
             requires_approval(mode, name, input, always, &ctx)
@@ -1358,6 +1375,8 @@ mod delegation_tests {
         begun: usize,
         ended: usize,
         finished: Vec<(u64, u64)>,
+        /// O registro de alteração que veio com cada ferramenta terminada.
+        changed: Vec<Option<FileChange>>,
     }
 
     impl Seen {
@@ -1373,6 +1392,7 @@ mod delegation_tests {
                     Event::HelperFinished {
                         elapsed_ms, tokens, ..
                     } => seen.finished.push((elapsed_ms, tokens)),
+                    Event::ToolFinished { change, .. } => seen.changed.push(change),
                     _ => {}
                 }
             }
@@ -1397,6 +1417,9 @@ mod delegation_tests {
             skills: Vec::new(),
             browser: None,
             mode: PermissionMode::Bypass,
+            // Com pasta de cópias, as gravações deixam registro (só é criada
+            // se alguma ferramenta gravar).
+            changes: Some(workspace.join("_copias")),
         };
         let engine = Engine::new();
         std::thread::spawn({
@@ -1416,6 +1439,7 @@ mod delegation_tests {
             usage: None,
             thinking_ms: None,
             helper_traces: Vec::new(),
+            file_changes: Vec::new(),
         }];
         let (cancelled, error, _) = drive(
             &engine,
@@ -1737,6 +1761,71 @@ mod delegation_tests {
     }
 
     #[test]
+    fn the_assistant_records_the_files_it_changes_so_they_can_be_undone() {
+        let workspace = workspace();
+        let copies = workspace.join("_copias");
+        let (address, sent) = server(move |request| {
+            if results(request).is_empty() {
+                calls(&[
+                    (
+                        "write_file",
+                        json!({"path": "novo/relatorio.md", "content": "# Relatório\nversão 1\n"}),
+                    ),
+                    (
+                        "edit_file",
+                        json!({"path": "novo/relatorio.md", "old_string": "versão 1", "new_string": "versão 2"}),
+                    ),
+                    ("read_file", json!({"path": "a.txt"})),
+                ])
+            } else {
+                text("fim")
+            }
+        });
+        let (history, _, error, seen) = run(&address, &workspace, "faça", |_| {});
+
+        assert_eq!(error, None);
+        // A interface recebe o registro junto do fim de cada ferramenta: só
+        // as que gravaram têm.
+        assert_eq!(seen.changed.len(), 3, "{seen:?}");
+        assert!(seen.changed[0].is_some() && seen.changed[1].is_some());
+        assert!(seen.changed[2].is_none(), "ler não altera nada");
+
+        // O registro fica na conversa, apontando para a chamada que o fez.
+        let changes = &history[2].file_changes;
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].tool_use_id, "call_0");
+        assert_eq!(changes[1].tool_use_id, "call_1");
+        assert!(changes[0].created && !changes[1].created);
+        assert!(
+            changes[0].path.ends_with("relatorio.md"),
+            "{}",
+            changes[0].path
+        );
+        assert_eq!(changes[0].created_dirs.len(), 1);
+        assert!(std::fs::read_to_string(workspace.join("novo/relatorio.md"))
+            .unwrap()
+            .contains("versão 2"));
+
+        // Desfazer, de trás para frente: o arquivo volta e depois some, com a
+        // pasta que a criação tinha feito.
+        crate::changes::undo(&copies, &changes[1]).unwrap();
+        assert!(std::fs::read_to_string(workspace.join("novo/relatorio.md"))
+            .unwrap()
+            .contains("versão 1"));
+        crate::changes::undo(&copies, &changes[0]).unwrap();
+        assert!(!workspace.join("novo").exists());
+
+        // O modelo não fica sabendo do registro: só do resultado.
+        let (_, mains) = requests(&sent);
+        let last = mains[1].to_string();
+        assert!(last.contains("atualizado"), "{last}");
+        assert!(!last.contains("file_changes") && !last.contains("_copias"));
+        let mut repaired = history.clone();
+        assert!(!crate::model::repair_history(&mut repaired));
+        std::fs::remove_dir_all(&workspace).unwrap();
+    }
+
+    #[test]
     fn stopping_the_assistant_stops_the_helpers() {
         let workspace = workspace();
         let (address, _) = server(move |request| {
@@ -1838,6 +1927,7 @@ mod live_tests {
                 skills,
                 browser: None,
                 mode: PermissionMode::Manual,
+                changes: None,
             },
             workspace,
         })
@@ -1853,6 +1943,7 @@ mod live_tests {
             usage: None,
             thinking_ms: None,
             helper_traces: Vec::new(),
+            file_changes: Vec::new(),
         }
     }
 
@@ -2023,6 +2114,7 @@ mod live_tests {
             skills: live.tool_ctx.skills.clone(),
             browser: None,
             mode,
+            changes: None,
         };
         let engine = Engine::new();
         let (tx, rx) = std::sync::mpsc::channel::<Event>();
@@ -2387,6 +2479,7 @@ mod live_tests {
                 skills,
                 browser: None,
                 mode: PermissionMode::Automatic,
+                changes: None,
             },
             workspace,
         };
@@ -2481,6 +2574,7 @@ mod live_tests {
                 skills,
                 browser: None,
                 mode: PermissionMode::Automatic,
+                changes: None,
             },
             workspace,
         };

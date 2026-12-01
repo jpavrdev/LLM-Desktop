@@ -24,6 +24,11 @@ pub const CODE_TEXT: Color32 = Color32::from_rgb(40, 40, 38);
 pub const LINK: Color32 = Color32::from_rgb(55, 103, 210);
 pub const ERROR: Color32 = Color32::from_rgb(186, 58, 48);
 pub const OK: Color32 = Color32::from_rgb(56, 128, 88);
+// Diferença entre duas versões de um arquivo: o que entrou e o que saiu.
+pub const DIFF_ADD: Color32 = Color32::from_rgb(224, 242, 229);
+pub const DIFF_ADD_TEXT: Color32 = Color32::from_rgb(28, 92, 52);
+pub const DIFF_REMOVE: Color32 = Color32::from_rgb(250, 228, 224);
+pub const DIFF_REMOVE_TEXT: Color32 = Color32::from_rgb(150, 44, 36);
 
 /// Tamanho do corpo do texto e pesos da fonte variável do Windows.
 pub const BODY: f32 = 15.5;

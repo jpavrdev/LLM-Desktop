@@ -8,6 +8,7 @@
 //! - `providers`: outros serviços de IA e as listas de modelos deles
 //! - `context`: aviso de quando a conversa está perto do limite do modelo
 //! - `tools`: ferramentas de arquivos e comandos
+//! - `changes`: cópia dos arquivos alterados, para ver a diferença e desfazer
 //! - `helper`: auxiliares a quem o assistente passa tarefas de leitura
 //! - `fetch`: leitura de páginas da web sem o navegador embutido
 //! - `skills`: instruções especializadas no formato do Claude (SKILL.md)
@@ -18,6 +19,7 @@
 mod agent;
 mod api;
 mod browser;
+mod changes;
 mod config;
 mod context;
 mod extract;

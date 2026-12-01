@@ -85,6 +85,34 @@ pub struct Turn {
     /// quando a conversa é recarregada: não vai para o modelo.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub helper_traces: Vec<HelperTrace>,
+    /// Os arquivos que as ferramentas deste turno alteraram, com a cópia para
+    /// desfazer. Só para exibir e desfazer: não vai para o modelo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_changes: Vec<FileChange>,
+}
+
+/// Uma alteração que o assistente fez num arquivo (ver `changes`). As cópias
+/// do arquivo antes e depois ficam na pasta de alterações da conversa, com o
+/// nome `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    /// Nome base dos arquivos da cópia (`<id>.before` e `<id>.after`).
+    pub id: String,
+    pub tool_use_id: String,
+    /// O arquivo alterado, em caminho completo.
+    pub path: String,
+    /// O arquivo não existia: o assistente criou ele.
+    #[serde(default)]
+    pub created: bool,
+    /// Pastas que a gravação criou, da mais funda para a mais rasa.
+    #[serde(default)]
+    pub created_dirs: Vec<String>,
+    /// O usuário já desfez esta alteração.
+    #[serde(default)]
+    pub undone: bool,
+    /// O modelo já foi avisado do desfazer, na mensagem seguinte do usuário.
+    #[serde(default)]
+    pub told: bool,
 }
 
 /// Uma ferramenta que um auxiliar usou, como fica guardada na conversa.
@@ -259,6 +287,7 @@ pub fn repair_history(messages: &mut Vec<Turn>) -> bool {
                             usage: None,
                             thinking_ms: None,
                             helper_traces: Vec::new(),
+                            file_changes: Vec::new(),
                         },
                     );
                     changed = true;

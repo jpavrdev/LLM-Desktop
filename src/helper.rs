@@ -153,6 +153,7 @@ fn work(
         usage,
         thinking_ms: None,
         helper_traces: Vec::new(),
+        file_changes: Vec::new(),
     };
     // O auxiliar começa sem histórico: só a tarefa.
     let mut history = vec![turn(
@@ -238,6 +239,7 @@ fn work(
             usage: Some(outcome.usage),
             thinking_ms: outcome.thinking_ms,
             helper_traces: Vec::new(),
+            file_changes: Vec::new(),
         });
 
         let mut results = Vec::new();
@@ -427,6 +429,7 @@ mod tests {
             skills: Vec::new(),
             browser: None,
             mode: crate::agent::PermissionMode::Automatic,
+            changes: None,
         }
     }
 

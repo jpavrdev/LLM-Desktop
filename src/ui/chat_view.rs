@@ -1,16 +1,22 @@
 //! Conversão dos turnos em itens de tela e a renderização da conversa.
 
 use super::{icons, md, theme};
-use crate::model::{Block, Role, Turn, Usage};
+use crate::changes;
+use crate::model::{Block, FileChange, Role, Turn, Usage};
 use crate::tools;
 use egui::{
     pos2, vec2, Align, Align2, Color32, Layout, Margin, Rect, Sense, Stroke, TextWrapMode, Ui,
     UiBuilder,
 };
 use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 const MAX_INPUT_SHOWN: usize = 600;
 const MAX_OUTPUT_SHOWN: usize = 12_000;
+/// Até quantas linhas da diferença desenhar. Depois disso, um aviso.
+const MAX_DIFF_LINES: usize = 60;
 
 /// Um bloco da conversa na tela.
 #[derive(Debug, Clone)]
@@ -36,7 +42,31 @@ pub enum Item {
         is_error: bool,
         /// Numa chamada de `delegate_task`, o que o auxiliar já fez.
         helper: Option<HelperView>,
+        /// Quando a ferramenta alterou um arquivo: o registro, para mostrar a
+        /// diferença e desfazer.
+        change: Option<FileChange>,
     },
+}
+
+/// O que o usuário pediu de dentro da conversa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Desfaz a alteração de id dado.
+    Undo(String),
+    /// Devolve a versão anterior de uma alteração que não dá para desfazer
+    /// sem apagar o que veio depois (o usuário já viu o aviso).
+    Restore(String),
+}
+
+/// O que a conversa precisa de fora para ser desenhada.
+pub struct View<'a> {
+    /// A diferença de cada alteração, calculada quando a linha abre.
+    pub diffs: &'a mut changes::DiffCache,
+    /// Alterações cujo arquivo mudou depois: nelas só resta restaurar.
+    pub blocked: &'a HashSet<String>,
+    /// Com o assistente trabalhando, não se desfaz: ele pode estar no meio de
+    /// uma sequência de edições no mesmo arquivo.
+    pub busy: bool,
 }
 
 /// O que um auxiliar fez, ou está fazendo, numa chamada de `delegate_task`.
@@ -119,7 +149,10 @@ pub fn items_from_history(messages: &[Turn]) -> Vec<Item> {
                     .content
                     .iter()
                     .find_map(|b| match b {
-                        Block::Text { text } => Some(text.clone()),
+                        // Avisos do programa vão para o modelo e não aparecem.
+                        Block::Text { text } if !text.starts_with(changes::NOTICE) => {
+                            Some(text.clone())
+                        }
                         _ => None,
                     })
                     .unwrap_or_default();
@@ -160,6 +193,8 @@ pub fn items_from_history(messages: &[Turn]) -> Vec<Item> {
                     }
                     let (output, is_error) = find_result(messages, index, &id);
                     let summary = tools::summarize(&name, &input);
+                    // O registro da alteração ficou guardado junto do resultado.
+                    let change = find_change(messages, index, &id);
                     // Numa delegação, o caminho do auxiliar ficou guardado junto do resultado.
                     let helper = (name == crate::helper::TOOL)
                         .then(|| find_trace(messages, index, &id))
@@ -174,6 +209,7 @@ pub fn items_from_history(messages: &[Turn]) -> Vec<Item> {
                         output: Some(output),
                         is_error,
                         helper,
+                        change,
                     });
                 }
             }
@@ -182,10 +218,21 @@ pub fn items_from_history(messages: &[Turn]) -> Vec<Item> {
     items
 }
 
-/// Procura, nos turnos de usuário seguintes, o registro do auxiliar de uma
-/// chamada de `delegate_task`.
+/// Os turnos de usuário que respondem ao turno `from`: os que vêm logo depois
+/// dele, até a primeira fala do assistente. É onde ficam os resultados das
+/// chamadas e os registros delas.
+fn replies(messages: &[Turn], from: usize) -> impl Iterator<Item = &Turn> {
+    messages
+        .iter()
+        .skip(from + 1)
+        .take_while(|turn| turn.role == Role::User)
+}
+
+/// Procura o registro do auxiliar de uma chamada de `delegate_task`. Como a
+/// conversa é redesenhada a todo momento, só olha os turnos da resposta: nunca
+/// a conversa inteira.
 fn find_trace(messages: &[Turn], from: usize, id: &str) -> Option<crate::model::HelperTrace> {
-    messages.iter().skip(from + 1).find_map(|turn| {
+    replies(messages, from).find_map(|turn| {
         turn.helper_traces
             .iter()
             .find(|trace| trace.tool_use_id == id)
@@ -193,12 +240,20 @@ fn find_trace(messages: &[Turn], from: usize, id: &str) -> Option<crate::model::
     })
 }
 
+/// Procura o registro da alteração que uma chamada de `write_file` ou
+/// `edit_file` fez num arquivo.
+fn find_change(messages: &[Turn], from: usize, id: &str) -> Option<FileChange> {
+    replies(messages, from).find_map(|turn| {
+        turn.file_changes
+            .iter()
+            .find(|change| change.tool_use_id == id)
+            .cloned()
+    })
+}
+
 /// Procura o resultado de uma chamada nos turnos de usuário seguintes.
 fn find_result(messages: &[Turn], from: usize, id: &str) -> (String, bool) {
-    for turn in messages.iter().skip(from + 1) {
-        if turn.role != Role::User {
-            break;
-        }
+    for turn in replies(messages, from) {
         for (tool_use_id, content, is_error) in turn.tool_results() {
             if tool_use_id == id {
                 return (content, is_error);
@@ -236,7 +291,13 @@ pub fn start_response(live: &mut Vec<Item>) {
     });
 }
 
-pub fn finish_tool(live: &mut [Item], id: &str, output: &str, is_error: bool) {
+pub fn finish_tool(
+    live: &mut [Item],
+    id: &str,
+    output: &str,
+    is_error: bool,
+    change: Option<FileChange>,
+) {
     if let Some(item) = live
         .iter_mut()
         .rev()
@@ -245,11 +306,14 @@ pub fn finish_tool(live: &mut [Item], id: &str, output: &str, is_error: bool) {
         if let Item::Tool {
             output: slot,
             is_error: flag,
+            change: record,
             ..
         } = item
         {
             *slot = Some(output.to_string());
             *flag = is_error;
+            // Só a ferramenta que deu certo deixou alteração no arquivo.
+            *record = if is_error { None } else { change };
         }
     }
 }
@@ -287,14 +351,17 @@ fn helper_of<'a>(live: &'a mut [Item], id: &str) -> Option<&'a mut HelperView> {
     })
 }
 
-pub fn render(ui: &mut Ui, items: &[Item]) {
+/// Desenha a conversa e devolve o que o usuário pediu nela (por enquanto, só
+/// desfazer alterações).
+pub fn render(ui: &mut Ui, items: &[Item], view: &mut View) -> Vec<Action> {
+    let mut actions = Vec::new();
     let mut index = 0;
     while index < items.len() {
         let item = &items[index];
         if is_activity(item) {
             // Raciocínio e ferramentas em sequência formam um bloco só de linhas
             // compactas, como a lista de etapas do Claude.
-            activity_block(ui, items, &mut index);
+            activity_block(ui, items, &mut index, view, &mut actions);
             ui.add_space(6.0);
             continue;
         }
@@ -312,7 +379,7 @@ pub fn render(ui: &mut Ui, items: &[Item]) {
                 if !thinking.trim().is_empty() {
                     let only = [item.clone()];
                     let mut skip = 0;
-                    activity_block(ui, &only, &mut skip);
+                    activity_block(ui, &only, &mut skip, view, &mut actions);
                     ui.add_space(4.0);
                 }
                 if !text.trim().is_empty() {
@@ -330,6 +397,7 @@ pub fn render(ui: &mut Ui, items: &[Item]) {
         }
         index += 1;
     }
+    actions
 }
 
 /// Itens que aparecem como linhas compactas: ferramentas e raciocínio sem texto.
@@ -354,7 +422,13 @@ enum Step {
 }
 
 /// Um retângulo de borda fina com as linhas de atividade em sequência.
-fn activity_block(ui: &mut Ui, items: &[Item], index: &mut usize) {
+fn activity_block(
+    ui: &mut Ui,
+    items: &[Item],
+    index: &mut usize,
+    view: &mut View,
+    actions: &mut Vec<Action>,
+) {
     let start = *index;
     while items.get(*index).is_some_and(is_activity) {
         *index += 1;
@@ -396,6 +470,7 @@ fn activity_block(ui: &mut Ui, items: &[Item], index: &mut usize) {
                             prose(ui, thinking, start + position);
                             ui.add_space(4.0);
                         },
+                        |_| {},
                     ),
                     Item::Tool {
                         name,
@@ -404,6 +479,7 @@ fn activity_block(ui: &mut Ui, items: &[Item], index: &mut usize) {
                         output,
                         is_error,
                         helper,
+                        change,
                         ..
                     } => {
                         let running = output.is_none();
@@ -417,6 +493,7 @@ fn activity_block(ui: &mut Ui, items: &[Item], index: &mut usize) {
                         let output = output.clone();
                         let name = name.clone();
                         let helper = helper.clone();
+                        let change = change.clone();
                         // Numa delegação, a linha diz o que o auxiliar fez, não
                         // como foi a chamada.
                         let label = match &helper {
@@ -441,6 +518,10 @@ fn activity_block(ui: &mut Ui, items: &[Item], index: &mut usize) {
                                         failed,
                                         start + position,
                                     );
+                                    return;
+                                }
+                                if let Some(change) = &change {
+                                    change_body(ui, change, view.diffs, &view.blocked);
                                     return;
                                 }
                                 ui.add_space(2.0);
@@ -493,12 +574,229 @@ fn activity_block(ui: &mut Ui, items: &[Item], index: &mut usize) {
                                 }
                                 ui.add_space(4.0);
                             },
+                            |ui| {
+                                undo_control(ui, change.as_ref(), &view.blocked, view.busy, actions)
+                            },
                         );
                     }
                     Item::User { .. } => unreachable!("mensagens do usuário não são atividade"),
                 }
             }
         });
+}
+
+/// À direita da linha de uma alteração em arquivo: o botão de desfazer. Fica
+/// à vista mesmo com a linha fechada, porque é o que o usuário mais procura
+/// depois de ver que o assistente errou.
+fn undo_control(
+    ui: &mut Ui,
+    change: Option<&FileChange>,
+    blocked: &HashSet<String>,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    let Some(change) = change else {
+        return;
+    };
+    if change.undone {
+        ui.label(theme::label("Desfeita", 12.5, theme::MUTED));
+    } else if busy {
+        // Enquanto o assistente trabalha, não se desfaz: ele pode estar no
+        // meio de uma sequência de edições no mesmo arquivo.
+    } else if blocked.contains(&change.id) {
+        if change.created {
+            ui.label(theme::label("Não dá para desfazer", 12.5, theme::FAINT))
+                .on_hover_text(changes::CHANGED_AFTER);
+        } else if theme::text_button(ui, "Restaurar", 12.5, theme::MUTED)
+            .on_hover_text(
+                "O arquivo mudou depois desta alteração. Isso grava a versão \
+                 anterior por cima do que há agora.",
+            )
+            .clicked()
+        {
+            actions.push(Action::Restore(change.id.clone()));
+        }
+    } else if theme::text_button(ui, "Desfazer", 12.5, theme::MUTED)
+        .on_hover_text(if change.created {
+            "Apaga o arquivo, que não existia antes desta resposta"
+        } else {
+            "Devolve o arquivo ao que era antes desta edição"
+        })
+        .clicked()
+    {
+        actions.push(Action::Undo(change.id.clone()));
+    }
+}
+
+/// O que aparece ao abrir a linha de uma alteração em arquivo: o arquivo, o
+/// que mudou linha a linha e o estado do desfazer.
+fn change_body(
+    ui: &mut Ui,
+    change: &FileChange,
+    diffs: &mut changes::DiffCache,
+    blocked: &HashSet<String>,
+) {
+    ui.add_space(2.0);
+    caption(ui, format!("Arquivo `{}`", change.path));
+    let shown = diffs.show(change);
+    diff_view(ui, &shown);
+    if change.undone {
+        caption(
+            ui,
+            if change.created {
+                "Alteração desfeita. O arquivo foi apagado, porque não existia antes."
+            } else {
+                "Alteração desfeita. O arquivo voltou ao que era antes."
+            }
+            .to_string(),
+        );
+    } else if blocked.contains(&change.id) {
+        note(ui, changes::CHANGED_AFTER);
+    }
+    ui.add_space(4.0);
+}
+
+/// A diferença entre a versão de antes e a de depois, linha a linha.
+fn diff_view(ui: &mut Ui, shown: &Arc<changes::Shown>) {
+    match shown.as_ref() {
+        changes::Shown::Missing => note(
+            ui,
+            "A cópia desta alteração não existe mais no computador, então não dá \
+             para mostrar a diferença.",
+        ),
+        changes::Shown::Binary => note(
+            ui,
+            "O arquivo não é de texto, então não dá para mostrar a diferença.",
+        ),
+        changes::Shown::Diff(diff) => {
+            caption(ui, line_counts(diff.added, diff.removed));
+            if diff.lines.is_empty() {
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(30.0);
+                egui::Frame::new()
+                    .fill(theme::CODE_BG)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        // A linha de atividade é horizontal: as linhas da diferença
+                        // vão uma sob a outra, dentro da largura da conversa. Não
+                        // há rolagem própria: quem rola é a conversa.
+                        let available = (ui.available_width() - 40.0).max(120.0);
+                        ui.set_min_width(available);
+                        ui.vertical(|ui| {
+                            ui.set_width(available - 12.0);
+                            for line in diff.lines.iter().take(MAX_DIFF_LINES) {
+                                diff_line(ui, line);
+                            }
+                            if diff.lines.len() > MAX_DIFF_LINES {
+                                let rest = diff.lines.len() - MAX_DIFF_LINES;
+                                note(ui, &format!("… mais {rest} linhas, não mostradas."));
+                            }
+                        });
+                    });
+            });
+        }
+    }
+}
+
+/// Uma linha da diferença: o sinal à esquerda e o texto, com fundo colorido
+/// no que entrou e no que saiu.
+fn diff_line(ui: &mut Ui, line: &changes::Line) {
+    let (fill, color, sign, text): (Option<Color32>, Color32, &str, Cow<'_, str>) = match line {
+        changes::Line::Same(text) => (None, theme::CODE_TEXT, " ", Cow::Borrowed(text)),
+        changes::Line::Removed(text) => (
+            Some(theme::DIFF_REMOVE),
+            theme::DIFF_REMOVE_TEXT,
+            "-",
+            Cow::Borrowed(text),
+        ),
+        changes::Line::Added(text) => (
+            Some(theme::DIFF_ADD),
+            theme::DIFF_ADD_TEXT,
+            "+",
+            Cow::Borrowed(text),
+        ),
+        changes::Line::Gap(count) => (
+            Some(theme::SECONDARY),
+            theme::FAINT,
+            "…",
+            Cow::Owned(if *count == 1 {
+                "1 linha igual, não mostrada".to_string()
+            } else {
+                format!("{count} linhas iguais, não mostradas")
+            }),
+        ),
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    if let Some(fill) = fill {
+        ui.painter().rect_filled(rect, 3.0, fill);
+    }
+    let y = rect.center().y;
+    // A linha vai até a borda e corta, sem quebrar; inteira, aparece ao parar
+    // o mouse em cima.
+    let painter = ui.painter().with_clip_rect(rect.shrink2(vec2(8.0, 0.0)));
+    painter.text(
+        pos2(rect.left() + 8.0, y),
+        Align2::LEFT_CENTER,
+        sign,
+        egui::FontId::monospace(12.5),
+        color,
+    );
+    painter.text(
+        pos2(rect.left() + 26.0, y),
+        Align2::LEFT_CENTER,
+        text.as_ref(),
+        egui::FontId::monospace(12.5),
+        color,
+    );
+    if text.chars().count() > 120 {
+        response.on_hover_text(text.to_string());
+    }
+}
+
+/// "3 linhas adicionadas, 1 removida".
+fn line_counts(added: usize, removed: usize) -> String {
+    let mut parts = Vec::new();
+    if added > 0 {
+        parts.push(if added == 1 {
+            "1 linha adicionada".to_string()
+        } else {
+            format!("{added} linhas adicionadas")
+        });
+    }
+    if removed > 0 {
+        parts.push(if removed == 1 {
+            "1 linha removida".to_string()
+        } else {
+            format!("{removed} linhas removidas")
+        });
+    }
+    if parts.is_empty() {
+        "Nenhuma linha de texto mudou.".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Texto pequeno e claro, alinhado com o conteúdo das linhas.
+fn caption(ui: &mut Ui, text: String) {
+    ui.horizontal(|ui| {
+        ui.add_space(30.0);
+        ui.label(theme::label(text, 12.0, theme::FAINT));
+    });
+}
+
+/// Aviso em texto corrido, quebrando nas linhas.
+fn note(ui: &mut Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(30.0);
+        ui.add(
+            egui::Label::new(theme::label(text.to_string(), 12.5, theme::MUTED))
+                .wrap_mode(TextWrapMode::Wrap),
+        );
+    });
 }
 
 /// O texto da linha de uma delegação. Enquanto o auxiliar trabalha, diz o que
@@ -528,13 +826,6 @@ fn helper_body(
     failed: bool,
     id: usize,
 ) {
-    fn caption(ui: &mut Ui, text: String) {
-        ui.horizontal(|ui| {
-            ui.add_space(30.0);
-            ui.label(theme::label(text, 12.0, theme::FAINT));
-        });
-    }
-
     ui.add_space(2.0);
     // A tarefa em texto corrido: o resto da chamada não diz nada ao usuário.
     caption(ui, "Tarefa".to_string());
@@ -620,7 +911,8 @@ fn helper_step_row(ui: &mut Ui, step: &HelperStepView) {
 }
 
 /// Uma linha de atividade: 26 pixels de altura, com o estado à esquerda e uma
-/// seta à direita que abre os detalhes.
+/// seta à direita que abre os detalhes. `trailing` desenha, antes da seta, o
+/// que a linha oferece além de abrir (por enquanto, desfazer).
 #[allow(clippy::too_many_arguments)]
 fn activity_row(
     ui: &mut Ui,
@@ -631,6 +923,7 @@ fn activity_row(
     first: bool,
     last: bool,
     body: impl FnOnce(&mut Ui),
+    trailing: impl FnOnce(&mut Ui),
 ) {
     let open = ui
         .ctx()
@@ -666,11 +959,29 @@ fn activity_row(
             Step::Neutral => {}
         }
     }
+    // O que vem à direita entra da borda para dentro, até a seta. Vem depois
+    // do retângulo da linha, por isso fica por cima e fica com o clique.
+    let mut tail = ui.new_child(
+        UiBuilder::new()
+            .id_salt(format!("cauda{}", id.value()))
+            .max_rect(Rect::from_min_max(
+                pos2(rect.right() - 260.0, rect.top()),
+                pos2(rect.right() - 26.0, rect.bottom()),
+            ))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    trailing(&mut tail);
+    let used = tail.min_rect();
+    let label_right = if used.width() > 0.0 && used.height() > 0.0 {
+        used.left() - 8.0
+    } else {
+        rect.right() - 30.0
+    };
     let left = if state == Step::Neutral { 10.0 } else { 28.0 };
     // O texto é cortado pela margem da seta, sem quebrar linha.
     let clip = Rect::from_min_max(
         pos2(rect.left() + left, rect.top()),
-        pos2(rect.right() - 30.0, rect.bottom()),
+        pos2(label_right, rect.bottom()),
     );
     ui.painter().with_clip_rect(clip).text(
         pos2(clip.left(), y),
@@ -696,13 +1007,14 @@ fn activity_row(
     }
 }
 
-/// Modo de teste (GLM_DESKTOP_PREVIA=raciocinio ou auxiliares): as linhas de
-/// raciocínio e as delegações vêm abertas, para dar para conferir o visual.
+/// Modo de teste (GLM_DESKTOP_PREVIA=raciocinio, auxiliares ou alteracoes): as
+/// linhas de raciocínio, as delegações e as alterações vêm abertas, para dar
+/// para conferir o visual.
 #[cfg(debug_assertions)]
 fn preview_open() -> bool {
     matches!(
         std::env::var("GLM_DESKTOP_PREVIA").as_deref(),
-        Ok("raciocinio" | "auxiliares")
+        Ok("raciocinio" | "auxiliares" | "alteracoes")
     )
 }
 
@@ -959,6 +1271,7 @@ pub fn render_pending(ui: &mut Ui, pending: &[Pending]) -> Vec<PendingAction> {
 mod tests {
     use super::*;
     use crate::model::{HelperStep as SavedStep, HelperTrace};
+    use crate::ui::test_ui;
     use serde_json::json;
 
     const TITLE: &str = "Auxiliar: Levantar os números";
@@ -972,6 +1285,7 @@ mod tests {
             output: None,
             is_error: false,
             helper: Some(helper),
+            change: None,
         }
     }
 
@@ -1033,7 +1347,7 @@ mod tests {
             helper_label(TITLE, &view(&mut live, "b")),
             format!("{TITLE} · Ler o arquivo b.txt")
         );
-        finish_tool(&mut live, "a", "resposta", false);
+        finish_tool(&mut live, "a", "resposta", false, None);
         let Item::Tool { output, helper, .. } = &live[0] else {
             panic!("esperava uma ferramenta")
         };
@@ -1054,6 +1368,7 @@ mod tests {
             usage: None,
             thinking_ms: None,
             helper_traces,
+            file_changes: Vec::new(),
         };
         let history = vec![
             turn(Role::Assistant, vec![], Vec::new()),
@@ -1136,6 +1451,7 @@ mod tests {
             "content":"x","is_error":false}],"attachments":[]}"#;
         let turn: Turn = serde_json::from_str(saved).unwrap();
         assert!(turn.helper_traces.is_empty());
+        assert!(turn.file_changes.is_empty());
         // O que foi guardado não entra na conversa que o modelo recebe.
         let mut with_record = turn.clone();
         with_record.helper_traces.push(HelperTrace {
@@ -1153,6 +1469,19 @@ mod tests {
             !with_record.to_api().to_string().contains("Ler o arquivo"),
             "mas não vai para o modelo"
         );
+        with_record.file_changes.push(FileChange {
+            id: "c1".to_string(),
+            tool_use_id: "t1".to_string(),
+            path: "nota.txt".to_string(),
+            created: false,
+            created_dirs: Vec::new(),
+            undone: false,
+            told: false,
+        });
+        assert!(
+            !with_record.to_api().to_string().contains("nota.txt"),
+            "o registro de alteração também não vai para o modelo"
+        );
         let reloaded: Turn = serde_json::from_str(&saved).unwrap();
         assert_eq!(reloaded.helper_traces.len(), 1);
         // Sem registro, a linha de uma delegação mostra só o título.
@@ -1167,6 +1496,7 @@ mod tests {
             usage: None,
             thinking_ms: None,
             helper_traces: Vec::new(),
+            file_changes: Vec::new(),
         };
         let items = items_from_history(&[call, turn]);
         let Some(Item::Tool { helper, .. }) =
@@ -1175,5 +1505,279 @@ mod tests {
             panic!("esperava uma ferramenta: {items:?}")
         };
         assert!(helper.is_none());
+    }
+
+    fn change(id: &str, created: bool, undone: bool) -> FileChange {
+        FileChange {
+            id: id.to_string(),
+            tool_use_id: format!("chamada-{id}"),
+            path: format!(r"C:\projeto\{id}.txt"),
+            created,
+            created_dirs: Vec::new(),
+            undone,
+            told: false,
+        }
+    }
+
+    fn edit(id: &str, change: Option<FileChange>) -> Item {
+        Item::Tool {
+            id: format!("chamada-{id}"),
+            name: "edit_file".to_string(),
+            summary: "Editar o arquivo nota.txt".to_string(),
+            input: json!({"path": "nota.txt"}),
+            output: Some("Arquivo `nota.txt` atualizado.".to_string()),
+            is_error: false,
+            helper: None,
+            change,
+        }
+    }
+
+    /// Desenha a conversa com os eventos dados e devolve as ações pedidas
+    /// nela e o retângulo do bloco de linhas (a primeira ocupa 26 pixels).
+    fn drawn(
+        ctx: &egui::Context,
+        items: Vec<Item>,
+        events: Vec<egui::Event>,
+        blocked: &[&str],
+        busy: bool,
+    ) -> (Vec<Action>, Rect) {
+        let mut diffs = changes::DiffCache::new();
+        let blocked: HashSet<String> = blocked.iter().map(|id| id.to_string()).collect();
+        let mut block = Rect::NOTHING;
+        let actions = test_ui::pass_sized(ctx, egui::vec2(700.0, 300.0), events, |ui| {
+            let mut view = View {
+                diffs: &mut diffs,
+                blocked: &blocked,
+                busy,
+            };
+            let actions = render(ui, &items, &mut view);
+            block = ui.min_rect();
+            actions
+        });
+        (actions, block)
+    }
+
+    /// Onde fica o botão de desfazer da primeira linha: à direita, antes da seta.
+    fn on_undo(block: Rect) -> egui::Pos2 {
+        pos2(block.right() - 63.0, block.top() + 13.0)
+    }
+
+    /// Clica no botão de desfazer da linha e devolve o que foi pedido.
+    fn click_undo(item: Item, blocked: &[&str], busy: bool) -> Vec<Action> {
+        let ctx = egui::Context::default();
+        let (_, block) = drawn(&ctx, vec![item.clone()], Vec::new(), blocked, busy);
+        drawn(
+            &ctx,
+            vec![item],
+            test_ui::tap(on_undo(block)),
+            blocked,
+            busy,
+        )
+        .0
+    }
+
+    #[test]
+    fn the_line_of_a_changed_file_offers_undo_without_opening() {
+        let ctx = egui::Context::default();
+        let item = edit("c1", Some(change("c1", false, false)));
+        let (actions, block) = drawn(&ctx, vec![item.clone()], Vec::new(), &[], false);
+        assert!(actions.is_empty());
+        // A linha começa fechada: uma linha de 26 pixels e o respiro de depois.
+        let closed = block.height();
+        assert!(closed < 45.0, "linha fechada é baixa: {block:?}");
+        let on_button = on_undo(block);
+        assert!(
+            on_button.x < block.right() - 26.0 && on_button.x > block.right() - 200.0,
+            "o botão fica entre o texto e a seta: {block:?}"
+        );
+
+        // Um clique no botão pede para desfazer aquela alteração…
+        let (actions, _) = drawn(
+            &ctx,
+            vec![item.clone()],
+            test_ui::tap(on_button),
+            &[],
+            false,
+        );
+        assert_eq!(actions, [Action::Undo("c1".to_string())]);
+        // …e o clique é do botão, não da linha: ela continua fechada.
+        let (actions, after) = drawn(&ctx, vec![item.clone()], Vec::new(), &[], false);
+        assert!(actions.is_empty());
+        assert!(
+            (after.height() - closed).abs() < 1.0,
+            "a linha não abre pelo botão: {after:?}"
+        );
+
+        // Um clique no resto da linha abre a diferença, sem pedir nada. (Os
+        // quadros usam a mesma tela, então o que um abriu o outro encontra.)
+        let on_label = pos2(block.left() + 120.0, block.top() + 13.0);
+        let (actions, _) = drawn(&ctx, vec![item.clone()], test_ui::tap(on_label), &[], false);
+        assert!(actions.is_empty());
+        let (_, open) = drawn(&ctx, vec![item], Vec::new(), &[], false);
+        assert!(open.height() > closed + 40.0, "a linha abriu: {open:?}");
+    }
+
+    #[test]
+    fn what_the_undo_button_does_depends_on_the_change() {
+        let edited = || edit("c1", Some(change("c1", false, false)));
+        // Com o assistente trabalhando, não se desfaz.
+        assert!(click_undo(edited(), &[], true).is_empty());
+        // Arquivo que mudou depois: só resta restaurar a versão anterior.
+        assert_eq!(
+            click_undo(edited(), &["c1"], false),
+            [Action::Restore("c1".to_string())]
+        );
+        // Arquivo criado e mudado depois não tem versão anterior.
+        let created = edit("c1", Some(change("c1", true, false)));
+        assert!(click_undo(created, &["c1"], false).is_empty());
+        // Já desfeita.
+        let undone = edit("c1", Some(change("c1", false, true)));
+        assert!(click_undo(undone, &[], false).is_empty());
+        // Linha sem alteração (uma leitura, por exemplo) não tem o botão.
+        assert!(click_undo(edit("c1", None), &[], false).is_empty());
+    }
+
+    #[test]
+    fn the_change_arrives_with_the_end_of_the_tool() {
+        let mut live = vec![Item::Tool {
+            id: "chamada-c1".to_string(),
+            name: "write_file".to_string(),
+            summary: String::new(),
+            input: json!({}),
+            output: None,
+            is_error: false,
+            helper: None,
+            change: None,
+        }];
+        // Ferramenta que deu certo: a linha passa a ter a alteração…
+        finish_tool(
+            &mut live,
+            "chamada-c1",
+            "ok",
+            false,
+            Some(change("c1", true, false)),
+        );
+        assert!(matches!(
+            &live[0],
+            Item::Tool {
+                output: Some(_),
+                change: Some(_),
+                ..
+            }
+        ));
+        // …e que falhou depois de registrar não deixa alteração.
+        let mut live = vec![Item::Tool {
+            id: "chamada-c1".to_string(),
+            name: "write_file".to_string(),
+            summary: String::new(),
+            input: json!({}),
+            output: None,
+            is_error: false,
+            helper: None,
+            change: None,
+        }];
+        finish_tool(
+            &mut live,
+            "chamada-c1",
+            "erro",
+            true,
+            Some(change("c1", true, false)),
+        );
+        assert!(matches!(
+            &live[0],
+            Item::Tool {
+                is_error: true,
+                change: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_saved_change_comes_back_with_its_line_and_notices_stay_hidden() {
+        let turn = |role, content, file_changes| Turn {
+            role,
+            content,
+            attachments: Vec::new(),
+            usage: None,
+            thinking_ms: None,
+            helper_traces: Vec::new(),
+            file_changes,
+        };
+        let notice = format!(
+            "{}O usuário desfez a alteração.</aviso_do_programa>",
+            changes::NOTICE
+        );
+        let history = vec![
+            turn(
+                Role::User,
+                vec![Block::Text {
+                    text: "Altere a nota".into(),
+                }],
+                Vec::new(),
+            ),
+            turn(
+                Role::Assistant,
+                vec![Block::ToolUse {
+                    id: "c1".to_string(),
+                    name: "edit_file".to_string(),
+                    input: json!({"path": "nota.txt"}),
+                }],
+                Vec::new(),
+            ),
+            turn(
+                Role::User,
+                vec![Block::ToolResult {
+                    tool_use_id: "c1".to_string(),
+                    content: "ok".into(),
+                    is_error: false,
+                }],
+                vec![FileChange {
+                    tool_use_id: "c1".to_string(),
+                    ..change("c1", false, true)
+                }],
+            ),
+            // O aviso do desfazer vai junto com a mensagem seguinte.
+            turn(
+                Role::User,
+                vec![
+                    Block::Text { text: notice },
+                    Block::Text {
+                        text: "Agora refaça".into(),
+                    },
+                ],
+                Vec::new(),
+            ),
+        ];
+        let items = items_from_history(&history);
+        let tool = items
+            .iter()
+            .find(|item| matches!(item, Item::Tool { .. }))
+            .expect("a linha da edição");
+        let Item::Tool {
+            change: Some(record),
+            ..
+        } = tool
+        else {
+            panic!("a linha traz o registro da alteração: {tool:?}")
+        };
+        assert!(record.undone && record.tool_use_id == "c1");
+        // O usuário vê só o que escreveu.
+        let said: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, ["Altere a nota", "Agora refaça"]);
+    }
+
+    #[test]
+    fn counts_come_in_plain_words() {
+        assert_eq!(line_counts(3, 1), "3 linhas adicionadas, 1 linha removida");
+        assert_eq!(line_counts(1, 0), "1 linha adicionada");
+        assert_eq!(line_counts(0, 2), "2 linhas removidas");
+        assert_eq!(line_counts(0, 0), "Nenhuma linha de texto mudou.");
     }
 }
