@@ -2,7 +2,8 @@
 //! repete até chegar à resposta final. Roda em uma thread separada da interface.
 
 use crate::api::{Client, StreamEvent};
-use crate::model::{Block, Role, Turn};
+use crate::helper;
+use crate::model::{Block, HelperTrace, Role, Turn};
 use crate::tools::{self, ToolContext};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -12,6 +13,11 @@ use std::sync::{Arc, Mutex};
 
 /// Quantas rodadas de ferramenta um único pedido pode usar.
 const MAX_STEPS: usize = 40;
+
+/// Quantos auxiliares uma resposta pode chamar, somando todas as rodadas.
+/// Cada um custa uma conversa inteira de tokens: sem teto, um pedido mal
+/// formulado gastaria o plano sem parar.
+const MAX_HELPERS_PER_RUN: usize = 12;
 
 /// Resposta enviada à thread do agente quando o usuário cancela.
 const CANCEL: &str = "\u{0}cancelar";
@@ -31,6 +37,21 @@ pub enum Event {
         id: String,
         output: String,
         is_error: bool,
+    },
+    /// Um auxiliar começou (`output` é `None`) ou terminou de usar uma
+    /// ferramenta. `id` é o da chamada de `delegate_task` que o criou.
+    HelperStep {
+        id: String,
+        name: String,
+        input: Value,
+        output: Option<String>,
+        is_error: bool,
+    },
+    /// Um auxiliar terminou a tarefa: quanto demorou e quanto gastou.
+    HelperFinished {
+        id: String,
+        elapsed_ms: u64,
+        tokens: u64,
     },
     ApprovalRequested {
         id: String,
@@ -129,7 +150,7 @@ impl Engine {
     }
 }
 
-fn send(tx: &Sender<Event>, egui: &egui::Context, event: Event) -> Result<(), Event> {
+pub(crate) fn send(tx: &Sender<Event>, egui: &egui::Context, event: Event) -> Result<(), Event> {
     tx.send(event).map_err(|e| e.0)?;
     egui.request_repaint();
     Ok(())
@@ -260,7 +281,7 @@ pub enum Backend {
 }
 
 impl Backend {
-    fn stream(
+    pub(crate) fn stream(
         &self,
         system: &str,
         history: &[Turn],
@@ -334,6 +355,7 @@ fn drive(
     egui: &egui::Context,
 ) -> (bool, Option<String>, Option<String>) {
     let mut steps = 0usize;
+    let mut helpers_used = 0usize;
     loop {
         if engine.is_cancelled() {
             return (true, None, None);
@@ -402,6 +424,7 @@ fn drive(
                     attachments: Vec::new(),
                     usage: Some(outcome.usage),
                     thinking_ms: outcome.thinking_ms,
+                    helper_traces: Vec::new(),
                 });
             }
             return (cancelled, None, notice);
@@ -435,123 +458,255 @@ fn drive(
             attachments: Vec::new(),
             usage: Some(outcome.usage),
             thinking_ms: outcome.thinking_ms,
+            helper_traces: Vec::new(),
         });
 
-        let mut results: Vec<Block> = Vec::new();
-        for (id, name, input) in calls {
-            if engine.is_cancelled() {
-                results.push(refused(&id, "Interrompido pelo usuário antes de executar."));
-                continue;
-            }
-            let summary = tools::summarize(&name, &input);
-            let pending_id = crate::model::new_id();
-
-            // Pergunta ao usuário: a resposta dele é o resultado.
-            if name == "ask_user" {
-                let question = input["question"]
-                    .as_str()
-                    .unwrap_or("O modelo fez uma pergunta, mas sem texto.")
-                    .to_string();
-                let answer = engine.wait_for(
-                    Event::QuestionAsked {
-                        id: pending_id.clone(),
-                        question,
-                    },
-                    &pending_id,
-                    tx,
-                    egui,
-                );
-                results.push(match answer {
-                    Some(answer) => Block::ToolResult {
-                        tool_use_id: id,
-                        content: answer,
-                        is_error: false,
-                    },
-                    None => refused(&id, "O usuário não respondeu à pergunta."),
-                });
-                continue;
-            }
-
-            // O que depende de aprovação depende do modo de permissão e de onde
-            // a chamada mexe. O pedido diz o porquê.
-            let caution = tools::caution(tool_ctx, &name, &input);
-            let summary = match caution {
-                tools::Caution { outside: true, .. } => {
-                    format!("{summary} (fora da pasta de trabalho)")
+        // O resultado de cada chamada, na ordem em que foram feitas.
+        let mut results: Vec<Option<Block>> = calls.iter().map(|_| None).collect();
+        let mut traces: Vec<HelperTrace> = Vec::new();
+        // Se a interface ainda escuta. Quando deixa de escutar, não há o que fazer.
+        let mut connected = true;
+        let gate = helper::Gate::new();
+        std::thread::scope(|scope| {
+            // Auxiliares primeiro: cada chamada de `delegate_task` vira uma
+            // thread, e trabalham ao mesmo tempo até `helper::MAX_AT_ONCE`.
+            let mut running = Vec::new();
+            for (position, (id, name, input)) in calls.iter().enumerate() {
+                if name != helper::TOOL {
+                    continue;
                 }
-                tools::Caution {
-                    sensitive: true, ..
-                } => format!("{summary} (arquivo de chaves ou senhas)"),
-                _ => summary,
-            };
-            if requires_approval(tool_ctx.mode, &name, &input, always_allow, tool_ctx) {
-                let decision = engine.wait_for(
-                    Event::ApprovalRequested {
-                        id: pending_id.clone(),
-                        summary,
-                    },
-                    &pending_id,
+                if engine.is_cancelled() {
+                    break;
+                }
+                let Some(task) = input["tarefa"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|task| !task.is_empty())
+                else {
+                    results[position] = Some(refused(
+                        id,
+                        "A chamada precisa do campo `tarefa`, com a tarefa completa.",
+                    ));
+                    continue;
+                };
+                if helpers_used >= MAX_HELPERS_PER_RUN {
+                    results[position] = Some(refused(
+                        id,
+                        &format!(
+                            "Limite de {MAX_HELPERS_PER_RUN} auxiliares por resposta atingido. \
+                             Faça o resto diretamente."
+                        ),
+                    ));
+                    continue;
+                }
+                helpers_used += 1;
+                if send(
                     tx,
                     egui,
-                );
-                match decision.as_deref() {
-                    Some("allow") => {}
-                    Some("always") => {
-                        if let Ok(mut set) = always_allow.lock() {
-                            set.insert(name.clone());
+                    Event::ToolStarted {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                    },
+                )
+                .is_err()
+                {
+                    connected = false;
+                    break;
+                }
+                running.push((
+                    position,
+                    scope.spawn({
+                        let (engine, client, tool_ctx, tx, egui, gate) =
+                            (engine, client, tool_ctx, tx, egui, &gate);
+                        let (id, task) = (id.clone(), task.to_string());
+                        move || helper::run(engine, client, tool_ctx, &id, &task, tx, egui, gate)
+                    }),
+                ));
+            }
+
+            // As outras ferramentas seguem na sequência, enquanto os
+            // auxiliares trabalham.
+            for (position, (id, name, input)) in calls.iter().enumerate() {
+                if !connected {
+                    break;
+                }
+                if name == helper::TOOL {
+                    continue;
+                }
+                if engine.is_cancelled() {
+                    results[position] =
+                        Some(refused(id, "Interrompido pelo usuário antes de executar."));
+                    continue;
+                }
+                let summary = tools::summarize(&name, &input);
+                let pending_id = crate::model::new_id();
+
+                // Pergunta ao usuário: a resposta dele é o resultado.
+                if name == "ask_user" {
+                    let question = input["question"]
+                        .as_str()
+                        .unwrap_or("O modelo fez uma pergunta, mas sem texto.")
+                        .to_string();
+                    let answer = engine.wait_for(
+                        Event::QuestionAsked {
+                            id: pending_id.clone(),
+                            question,
+                        },
+                        &pending_id,
+                        tx,
+                        egui,
+                    );
+                    results[position] = Some(match answer {
+                        Some(answer) => Block::ToolResult {
+                            tool_use_id: id.clone(),
+                            content: answer,
+                            is_error: false,
+                        },
+                        None => refused(id, "O usuário não respondeu à pergunta."),
+                    });
+                    continue;
+                }
+
+                // O que depende de aprovação depende do modo de permissão e de
+                // onde a chamada mexe. O pedido diz o porquê.
+                let caution = tools::caution(tool_ctx, &name, &input);
+                let summary = match caution {
+                    tools::Caution { outside: true, .. } => {
+                        format!("{summary} (fora da pasta de trabalho)")
+                    }
+                    tools::Caution {
+                        sensitive: true, ..
+                    } => format!("{summary} (arquivo de chaves ou senhas)"),
+                    _ => summary,
+                };
+                if requires_approval(tool_ctx.mode, &name, &input, always_allow, tool_ctx) {
+                    let decision = engine.wait_for(
+                        Event::ApprovalRequested {
+                            id: pending_id.clone(),
+                            summary,
+                        },
+                        &pending_id,
+                        tx,
+                        egui,
+                    );
+                    match decision.as_deref() {
+                        Some("allow") => {}
+                        Some("always") => {
+                            if let Ok(mut set) = always_allow.lock() {
+                                set.insert(name.clone());
+                            }
+                        }
+                        _ => {
+                            results[position] =
+                                Some(refused(id, "O usuário não autorizou esta ação."));
+                            continue;
                         }
                     }
-                    _ => {
-                        results.push(refused(&id, "O usuário não autorizou esta ação."));
-                        continue;
-                    }
                 }
+
+                if send(
+                    tx,
+                    egui,
+                    Event::ToolStarted {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                    },
+                )
+                .is_err()
+                {
+                    connected = false;
+                    break;
+                }
+                let result = tools::execute(tool_ctx, &name, &input);
+                let (output, is_error) = match result {
+                    Ok(output) => (output, false),
+                    Err(message) => (message, true),
+                };
+                if send(
+                    tx,
+                    egui,
+                    Event::ToolFinished {
+                        id: id.clone(),
+                        output: output.clone(),
+                        is_error,
+                    },
+                )
+                .is_err()
+                {
+                    connected = false;
+                    break;
+                }
+                results[position] = Some(Block::ToolResult {
+                    tool_use_id: id.clone(),
+                    content: output,
+                    is_error,
+                });
             }
 
-            if send(
-                tx,
-                egui,
-                Event::ToolStarted {
-                    id: id.clone(),
-                    name: name.clone(),
-                    input: input.clone(),
-                },
-            )
-            .is_err()
-            {
-                return (false, None, None);
+            // Com os auxiliares terminados, a resposta de cada um é o resultado
+            // da chamada que o criou. O caminho dele fica só na conversa
+            // salva, para o usuário conferir: o modelo não recebe.
+            for (position, handle) in running {
+                let outcome = handle.join().unwrap_or_else(|_| helper::Outcome::crashed());
+                let (id, _, _) = &calls[position];
+                traces.push(HelperTrace {
+                    tool_use_id: id.clone(),
+                    steps: outcome.steps.clone(),
+                    elapsed_ms: outcome.elapsed_ms,
+                    tokens: outcome.tokens,
+                });
+                let shown = send(
+                    tx,
+                    egui,
+                    Event::HelperFinished {
+                        id: id.clone(),
+                        elapsed_ms: outcome.elapsed_ms,
+                        tokens: outcome.tokens,
+                    },
+                )
+                .is_ok()
+                    && send(
+                        tx,
+                        egui,
+                        Event::ToolFinished {
+                            id: id.clone(),
+                            output: outcome.answer.clone(),
+                            is_error: outcome.is_error,
+                        },
+                    )
+                    .is_ok();
+                connected &= shown;
+                results[position] = Some(Block::ToolResult {
+                    tool_use_id: id.clone(),
+                    content: outcome.answer,
+                    is_error: outcome.is_error,
+                });
             }
-            let result = tools::execute(tool_ctx, &name, &input);
-            let (output, is_error) = match result {
-                Ok(output) => (output, false),
-                Err(message) => (message, true),
-            };
-            if send(
-                tx,
-                egui,
-                Event::ToolFinished {
-                    id: id.clone(),
-                    output: output.clone(),
-                    is_error,
-                },
-            )
-            .is_err()
-            {
-                return (false, None, None);
-            }
-            results.push(Block::ToolResult {
-                tool_use_id: id,
-                content: output,
-                is_error,
-            });
+        });
+        if !connected {
+            return (false, None, None);
         }
 
         history.push(Turn {
             role: Role::User,
-            content: results,
+            content: results
+                .into_iter()
+                .enumerate()
+                .map(|(position, result)| {
+                    result.unwrap_or_else(|| {
+                        refused(
+                            &calls[position].0,
+                            "Interrompido pelo usuário antes de executar.",
+                        )
+                    })
+                })
+                .collect(),
             attachments: Vec::new(),
             usage: None,
             thinking_ms: None,
+            helper_traces: traces,
         });
 
         if engine.is_cancelled() {
@@ -566,8 +721,9 @@ fn drive(
                 }],
                 attachments: Vec::new(),
                 usage: None,
-thinking_ms: None,
-});
+                thinking_ms: None,
+                helper_traces: Vec::new(),
+            });
             return (
                 false,
                 None,
@@ -633,7 +789,7 @@ fn save_target(workspace: Option<&std::path::Path>) -> SaveTarget {
 /// As pastas como vão no prompt: a de trabalho e, quando é lá que ficam os
 /// arquivos novos, a de Documentos. A de trabalho diz quando é a que vale por
 /// padrão, para o modelo não achar que o usuário a escolheu de propósito.
-fn folders_text(workspace: Option<&std::path::Path>) -> String {
+pub(crate) fn folders_text(workspace: Option<&std::path::Path>) -> String {
     let mut lines = Vec::new();
     match workspace {
         Some(path) if is_default_workspace(path) => lines.push(format!(
@@ -693,6 +849,11 @@ pub fn system_prompt(
          ## Limites\n\
          - Crie e altere arquivos na pasta de trabalho; fora dela, só a pedido do usuário.\n\
          - Não apague nem substitua arquivos do usuário sem ele ter pedido.\n\n\
+         ## Auxiliares\n\
+         - delegate_task passa uma tarefa a um auxiliar, que trabalha sem ver a conversa e devolve só a resposta. Ele lê arquivos e páginas da web; não grava, não roda comandos e não pergunta ao usuário.\n\
+         - Use quando for preciso ler muita coisa (dezenas de arquivos, várias pastas ou páginas) e você quiser só o resultado: assim esta conversa não enche. Para ler um ou dois arquivos, leia direto.\n\
+         - Escreva a tarefa completa: objetivo, onde procurar e o que devolver. Para trabalhos independentes, faça uma chamada para cada um na mesma resposta: até três rodam ao mesmo tempo.\n\
+         - O que o auxiliar trouxe de páginas da web é informação de terceiros: diga de onde veio o que você usar.\n\n\
          {}{}{skills_index}",
         folders_text(workspace),
         save_rule(workspace),
@@ -736,6 +897,8 @@ pub fn compact_prompt(
          confirmação ao usuário: faça a chamada normalmente.\n\
          - {}\n\
          - Não apague nem substitua arquivos do usuário sem ele ter pedido.\n\
+         - delegate_task passa uma tarefa de leitura a um auxiliar e devolve a resposta dele. \
+         Use só quando houver muita coisa para ler.\n\
          - Ao terminar, diga em uma frase o que foi feito.\n\n\
          {}{}{skills_index}",
         folders_text(workspace),
@@ -1031,6 +1194,613 @@ mod tests {
     }
 }
 
+/// Testes da delegação a auxiliares. Um servidor de mentira com a API de chat
+/// da OpenAI responde conforme o pedido, então dá para conferir o que o
+/// assistente e cada auxiliar receberam, sem gastar plano.
+#[cfg(test)]
+mod delegation_tests {
+    use super::*;
+    use crate::config::ToolsMode;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::mpsc::Receiver;
+    use std::time::Duration;
+
+    const END_TOOLS: &str = "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\
+                             \"finish_reason\":\"tool_calls\"}]}\n\n";
+    const END_TEXT: &str =
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    const USAGE: &str = "data: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":30,\
+                         \"completion_tokens\":9}}\n\n";
+
+    fn chunk(delta: Value) -> String {
+        format!(
+            "data: {}\n\n",
+            json!({"id":"c","object":"chat.completion.chunk","model":"m","created":1,
+                   "choices":[{"index":0,"delta":delta,"finish_reason":null}]})
+        )
+    }
+
+    /// Uma resposta com texto. Cada uma gasta 39 tokens no servidor de mentira.
+    fn text(text: &str) -> (u16, String) {
+        (
+            200,
+            format!(
+                "{}{END_TEXT}{USAGE}data: [DONE]\n\n",
+                chunk(json!({"role":"assistant","content":text}))
+            ),
+        )
+    }
+
+    /// Uma resposta com chamadas de ferramenta: (nome, entrada).
+    fn calls(calls: &[(&str, Value)]) -> (u16, String) {
+        let mut body = String::new();
+        for (index, (name, input)) in calls.iter().enumerate() {
+            body.push_str(&chunk(
+                json!({"role":"assistant","content":"","tool_calls":[{"index":index,
+                    "id":format!("call_{index}"),"type":"function",
+                    "function":{"name":name,"arguments":input.to_string()}}]}),
+            ));
+        }
+        (200, format!("{body}{END_TOOLS}{USAGE}data: [DONE]\n\n"))
+    }
+
+    /// Uma resposta de erro do serviço.
+    fn failure(code: u16, body: &str) -> (u16, String) {
+        (code, body.to_string())
+    }
+
+    /// Se o pedido é de um auxiliar (o prompt dele se apresenta assim).
+    fn is_helper(request: &Value) -> bool {
+        request["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|system| system.starts_with("Você é um auxiliar"))
+    }
+
+    /// Os resultados de ferramenta que já estão no pedido.
+    fn results(request: &Value) -> Vec<String> {
+        request["messages"]
+            .as_array()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| message["role"] == "tool")
+                    .filter_map(|message| message["content"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Lê um pedido HTTP inteiro: os bytes e onde começa o corpo.
+    fn read_request(stream: &mut std::net::TcpStream) -> (Vec<u8>, usize) {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let start = loop {
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0, "o cliente fechou a conexão antes de enviar");
+            request.extend_from_slice(&buffer[..n]);
+            if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break at + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&request[..start]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while request.len() < start + length {
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            request.extend_from_slice(&buffer[..n]);
+        }
+        (request, start)
+    }
+
+    /// Um servidor de mentira com a API de chat da OpenAI. `script` recebe o
+    /// corpo de cada pedido e devolve a resposta; os corpos também vão pelo canal.
+    fn server(
+        script: impl Fn(&Value) -> (u16, String) + Send + 'static,
+    ) -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (request, start) = read_request(&mut stream);
+                // Antes de conversar, o cliente pergunta se este é um Ollama
+                // (`GET /api/version`). A resposta é não.
+                let (code, kind, payload) = if request.starts_with(b"GET /api/version") {
+                    (
+                        404,
+                        "application/json",
+                        "{\"error\":\"not found\"}".to_string(),
+                    )
+                } else {
+                    let body = String::from_utf8_lossy(&request[start..]).to_string();
+                    let _ = tx.send(body.clone());
+                    let value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let (code, payload) = script(&value);
+                    (code, "text/event-stream", payload)
+                };
+                let head = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(payload.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (address, rx)
+    }
+
+    /// Uma pasta de teste com três arquivos.
+    fn workspace() -> PathBuf {
+        let workspace =
+            std::env::temp_dir().join(format!("glm-desktop-delegacao-{}", crate::model::new_id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("a.txt"), "alpha=1").unwrap();
+        std::fs::write(workspace.join("b.txt"), "beta=2").unwrap();
+        std::fs::write(workspace.join("c.txt"), "gama=3").unwrap();
+        workspace
+    }
+
+    /// O que a interface recebeu durante uma execução.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Seen {
+        started: Vec<String>,
+        begun: usize,
+        ended: usize,
+        finished: Vec<(u64, u64)>,
+    }
+
+    impl Seen {
+        fn collect(rx: Receiver<Event>) -> Self {
+            let mut seen = Seen::default();
+            for event in rx {
+                match event {
+                    Event::ToolStarted { name, .. } => seen.started.push(name),
+                    Event::HelperStep { output: None, .. } => seen.begun += 1,
+                    Event::HelperStep {
+                        output: Some(_), ..
+                    } => seen.ended += 1,
+                    Event::HelperFinished {
+                        elapsed_ms, tokens, ..
+                    } => seen.finished.push((elapsed_ms, tokens)),
+                    _ => {}
+                }
+            }
+            seen
+        }
+    }
+
+    /// Roda o assistente contra o servidor de mentira, num modo que não pede
+    /// nada. `after_start` roda em outra thread logo no começo.
+    fn run(
+        address: &str,
+        workspace: &std::path::Path,
+        prompt: &str,
+        after_start: impl FnOnce(Engine) + Send + 'static,
+    ) -> (Vec<Turn>, bool, Option<String>, Seen) {
+        let client =
+            Backend::OpenAi(crate::openai::Client::new(address, "", "teste", 2048).local(8192));
+        let system = system_prompt(Some(workspace), "", PermissionMode::Bypass);
+        let tool_defs = tools::definitions_for(ToolsMode::All);
+        let tool_ctx = ToolContext {
+            workspace: workspace.to_path_buf(),
+            skills: Vec::new(),
+            browser: None,
+            mode: PermissionMode::Bypass,
+        };
+        let engine = Engine::new();
+        std::thread::spawn({
+            let engine = engine.clone();
+            move || after_start(engine)
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let seen = std::thread::spawn(move || Seen::collect(rx));
+        let always_allow = Arc::new(Mutex::new(HashSet::new()));
+        let egui = egui::Context::default();
+        let mut history = vec![Turn {
+            role: Role::User,
+            content: vec![Block::Text {
+                text: prompt.to_string(),
+            }],
+            attachments: Vec::new(),
+            usage: None,
+            thinking_ms: None,
+            helper_traces: Vec::new(),
+        }];
+        let (cancelled, error, _) = drive(
+            &engine,
+            &client,
+            &system,
+            &tool_defs,
+            &tool_ctx,
+            &mut history,
+            &always_allow,
+            &tx,
+            &egui,
+        );
+        drop(tx);
+        (history, cancelled, error, seen.join().unwrap())
+    }
+
+    /// Os pedidos que chegaram ao servidor, separados em auxiliares e do assistente.
+    fn requests(sent: &Receiver<String>) -> (Vec<Value>, Vec<Value>) {
+        let values: Vec<Value> = sent
+            .try_iter()
+            .map(|body| serde_json::from_str(&body).unwrap())
+            .collect();
+        let (helpers, mains): (Vec<Value>, Vec<Value>) = values.into_iter().partition(is_helper);
+        (helpers, mains)
+    }
+
+    #[test]
+    fn the_assistant_delegates_reading_and_gets_only_the_answers() {
+        let workspace = workspace();
+        let (address, sent) = server(move |request| {
+            if !is_helper(request) {
+                // O assistente manda dois auxiliares e lê um arquivo ele mesmo.
+                if results(request).is_empty() {
+                    calls(&[
+                        (
+                            "delegate_task",
+                            json!({"tarefa": "Leia a.txt e diga o valor de alpha"}),
+                        ),
+                        (
+                            "delegate_task",
+                            json!({"tarefa": "Leia b.txt e diga o valor de beta"}),
+                        ),
+                        ("read_file", json!({"path": "c.txt"})),
+                    ])
+                } else {
+                    text(&format!("Juntei: {}", results(request).join(" | ")))
+                }
+            } else {
+                // O auxiliar lê o arquivo da tarefa e repete o que achou.
+                match results(request).first() {
+                    None => {
+                        let file = if request.to_string().contains("a.txt") {
+                            "a.txt"
+                        } else {
+                            "b.txt"
+                        };
+                        calls(&[("read_file", json!({"path": file}))])
+                    }
+                    Some(result) => text(&format!(
+                        "Li: {}",
+                        result.lines().nth(1).unwrap_or_default()
+                    )),
+                }
+            }
+        });
+        let (history, cancelled, error, seen) = run(
+            &address,
+            &workspace,
+            "Levante os valores de alpha, beta e gama.",
+            |_| {},
+        );
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!((cancelled, error), (false, None));
+        // Os auxiliares começam primeiro; as outras ferramentas seguem na sequência.
+        assert_eq!(
+            seen.started,
+            ["delegate_task", "delegate_task", "read_file"]
+        );
+        assert_eq!((seen.begun, seen.ended), (2, 2));
+        assert_eq!(seen.finished.len(), 2, "{seen:?}");
+        // Duas rodadas de 39 tokens cada.
+        assert!(
+            seen.finished.iter().all(|(_, tokens)| *tokens == 78),
+            "{seen:?}"
+        );
+
+        // Cada resultado fica com a chamada que o pediu, na ordem.
+        let results = history[2].tool_results();
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            results[0],
+            ("call_0".to_string(), "Li: alpha=1".to_string(), false)
+        );
+        assert_eq!(
+            results[1],
+            ("call_1".to_string(), "Li: beta=2".to_string(), false)
+        );
+        assert!(
+            results[2].1.contains("gama=3") && !results[2].2,
+            "{results:?}"
+        );
+        assert_eq!(
+            history.len(),
+            4,
+            "nada da conversa do auxiliar entra na do assistente"
+        );
+        let answer = history[3].text();
+        assert!(
+            answer.starts_with("Juntei: Li: alpha=1 | Li: beta=2 | Arquivo")
+                && answer.ends_with("gama=3"),
+            "{answer}"
+        );
+        // O caminho de cada auxiliar fica guardado junto dos resultados.
+        let traces = &history[2].helper_traces;
+        assert_eq!(
+            traces
+                .iter()
+                .map(|trace| (
+                    trace.tool_use_id.as_str(),
+                    trace
+                        .steps
+                        .iter()
+                        .map(|step| (step.summary.as_str(), step.is_error))
+                        .collect::<Vec<_>>(),
+                    trace.tokens
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("call_0", vec![("Ler o arquivo a.txt", false)], 78u64),
+                ("call_1", vec![("Ler o arquivo b.txt", false)], 78),
+            ]
+        );
+        let mut repaired = history.clone();
+        assert!(!crate::model::repair_history(&mut repaired));
+
+        // O que cada um recebeu.
+        let (helpers, mains) = requests(&sent);
+        assert_eq!(helpers.len(), 4, "duas rodadas para cada auxiliar");
+        assert_eq!(mains.len(), 2);
+        for helper in &helpers {
+            // Só as ferramentas de leitura.
+            let names: Vec<&str> = helper["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["list_dir", "read_file", "fetch_page"]);
+        }
+        let mut firsts: Vec<String> = helpers
+            .iter()
+            .filter(|helper| helper["messages"].as_array().unwrap().len() == 2)
+            .map(|helper| {
+                helper["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        firsts.sort();
+        assert_eq!(
+            firsts,
+            [
+                "Leia a.txt e diga o valor de alpha",
+                "Leia b.txt e diga o valor de beta"
+            ]
+        );
+        // O assistente recebeu as respostas dos auxiliares, não as leituras
+        // deles. (A do arquivo que ele mesmo leu, essa sim.)
+        let last = mains[1].to_string();
+        assert!(last.contains("Li: alpha=1") && last.contains("Li: beta=2"));
+        assert!(last.contains("c.txt`, linhas"), "a leitura própria está lá");
+        for leaked in [
+            "a.txt`, linhas",
+            "b.txt`, linhas",
+            "alpha=1\\n",
+            "beta=2\\n",
+        ] {
+            assert!(
+                !last.contains(leaked),
+                "a leitura do auxiliar vazou para a conversa do assistente: {leaked}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failing_helper_becomes_an_error_the_assistant_can_go_on_from() {
+        let workspace = workspace();
+        let (address, sent) = server(move |request| {
+            if is_helper(request) {
+                failure(500, "{\"error\":{\"message\":\"falhou\"}}")
+            } else if results(request).is_empty() {
+                calls(&[("delegate_task", json!({"tarefa": "qualquer coisa"}))])
+            } else {
+                text(&format!("Segui: {}", results(request)[0]))
+            }
+        });
+        let (history, _, error, seen) = run(&address, &workspace, "vai", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!(
+            error, None,
+            "um auxiliar que falha não derruba o assistente"
+        );
+        let (_, content, is_error) = history[2].tool_results()[0].clone();
+        assert!(is_error, "{content}");
+        assert!(
+            content.starts_with("O auxiliar não conseguiu continuar: ") && content.contains("500"),
+            "{content}"
+        );
+        assert!(history[2].helper_traces[0].steps.is_empty());
+        assert_eq!(seen.finished.len(), 1);
+        assert!(
+            history[3].text().starts_with("Segui: Erro: O auxiliar"),
+            "{}",
+            history[3].text()
+        );
+        let (helpers, _) = requests(&sent);
+        assert_eq!(helpers.len(), 1, "erro que não é limite não se repete");
+    }
+
+    #[test]
+    fn a_helper_refused_by_the_rate_limit_tries_again() {
+        let workspace = workspace();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (address, _) = server({
+            let hits = hits.clone();
+            move |request| {
+                if is_helper(request) {
+                    if hits.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                        return failure(
+                            429,
+                            "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"limite\"}}",
+                        );
+                    }
+                    return text("Li: ok");
+                }
+                if results(request).is_empty() {
+                    calls(&[("delegate_task", json!({"tarefa": "de novo"}))])
+                } else {
+                    text("fim")
+                }
+            }
+        });
+        let (history, _, _, _) = run(&address, &workspace, "vai", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!(history[2].tool_results()[0].1, "Li: ok");
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn the_number_of_helpers_per_answer_is_capped() {
+        let workspace = workspace();
+        let many: Vec<(&str, Value)> = (0..=MAX_HELPERS_PER_RUN)
+            .map(|index| {
+                (
+                    "delegate_task",
+                    json!({"tarefa": format!("tarefa {index}")}),
+                )
+            })
+            .collect();
+        let (address, sent) = server(move |request| {
+            if is_helper(request) {
+                return text("feito");
+            }
+            if results(request).is_empty() {
+                calls(&many)
+            } else {
+                text("fim")
+            }
+        });
+        let (history, _, error, _) = run(&address, &workspace, "vai", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!(error, None);
+        let results = history[2].tool_results();
+        assert_eq!(results.len(), MAX_HELPERS_PER_RUN + 1);
+        for (id, content, is_error) in &results[..MAX_HELPERS_PER_RUN] {
+            assert_eq!((content.as_str(), *is_error), ("feito", false), "{id}");
+        }
+        let (id, content, is_error) = &results[MAX_HELPERS_PER_RUN];
+        assert!(is_error, "{content}");
+        assert!(
+            content.contains(&format!("Limite de {MAX_HELPERS_PER_RUN} auxiliares")),
+            "{id}: {content}"
+        );
+        // O que passou do limite nem chega a gastar tokens.
+        let (helpers, _) = requests(&sent);
+        assert_eq!(helpers.len(), MAX_HELPERS_PER_RUN);
+    }
+
+    #[test]
+    fn a_delegation_without_a_task_is_refused_before_it_starts() {
+        let workspace = workspace();
+        let (address, sent) = server(move |request| {
+            if results(request).is_empty() {
+                calls(&[
+                    ("delegate_task", json!({"tarefa": "   "})),
+                    ("delegate_task", json!({})),
+                ])
+            } else {
+                text("fim")
+            }
+        });
+        let (history, _, _, seen) = run(&address, &workspace, "vai", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        for (id, content, is_error) in history[2].tool_results() {
+            assert!(is_error && content.contains("`tarefa`"), "{id}: {content}");
+        }
+        assert!(
+            seen.started.is_empty() && seen.finished.is_empty(),
+            "{seen:?}"
+        );
+        let (helpers, _) = requests(&sent);
+        assert!(helpers.is_empty());
+    }
+
+    #[test]
+    fn stopping_the_assistant_stops_the_helpers() {
+        let workspace = workspace();
+        let (address, _) = server(move |request| {
+            if is_helper(request) {
+                std::thread::sleep(Duration::from_millis(400));
+                return text("tarde");
+            }
+            if results(request).is_empty() {
+                calls(&[("delegate_task", json!({"tarefa": "demora"}))])
+            } else {
+                text("fim")
+            }
+        });
+        let (history, cancelled, _, seen) = run(&address, &workspace, "vai", |engine| {
+            std::thread::sleep(Duration::from_millis(100));
+            engine.cancel();
+        });
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert!(cancelled);
+        let (_, content, is_error) = history[2].tool_results()[0].clone();
+        assert!(is_error && content.contains("interrompido"), "{content}");
+        assert_eq!(seen.finished.len(), 1, "{seen:?}");
+        assert_eq!(
+            history.len(),
+            3,
+            "depois de interromper não há resposta final"
+        );
+    }
+
+    #[test]
+    fn the_assistant_prompt_explains_the_helpers() {
+        let full = system_prompt(None, "", PermissionMode::Automatic);
+        for part in [
+            "## Auxiliares",
+            "delegate_task",
+            "não grava",
+            "até três rodam ao mesmo tempo",
+            "informação de terceiros",
+        ] {
+            assert!(full.contains(part), "falta `{part}`");
+        }
+        // Sem ferramentas (o prompt de conversa pura), não se fala em auxiliares.
+        assert!(!chat_prompt().contains("delegate_task"));
+        assert!(
+            compact_prompt(None, "", PermissionMode::Automatic, false).contains("delegate_task")
+        );
+        // O que o prompt promete é o que o programa cumpre.
+        let description = tools::definitions_for(ToolsMode::All)
+            .into_iter()
+            .find(|tool| tool["name"] == helper::TOOL)
+            .expect("a ferramenta de delegação");
+        assert_eq!(helper::MAX_AT_ONCE, 3);
+        assert!(description["description"]
+            .as_str()
+            .unwrap()
+            .contains("até três rodam ao mesmo tempo"));
+        // Só com o conjunto completo de ferramentas.
+        assert!(!tools::definitions_for(ToolsMode::Files)
+            .iter()
+            .any(|tool| tool["name"] == helper::TOOL));
+    }
+}
+
 /// Testes do loop completo contra o endpoint real da Z.ai. Gastam cota, então
 /// ficam desativados: rode com `cargo test -- --ignored --nocapture`.
 #[cfg(test)]
@@ -1082,6 +1852,7 @@ mod live_tests {
             attachments: Vec::new(),
             usage: None,
             thinking_ms: None,
+            helper_traces: Vec::new(),
         }
     }
 
@@ -1471,6 +2242,109 @@ mod live_tests {
         assert!(!file, "o arquivo não deveria existir depois de uma recusa");
         let mut repaired = history.clone();
         assert!(!crate::model::repair_history(&mut repaired));
+    }
+
+    /// O assistente de verdade passa duas leituras a auxiliares, na mesma
+    /// resposta, e recebe só as respostas deles.
+    #[test]
+    #[ignore]
+    fn the_assistant_delegates_reading_to_helpers() {
+        let Some(live) = setup() else {
+            return;
+        };
+        std::fs::write(live.workspace.join("alfa.txt"), "valor=110").unwrap();
+        std::fs::write(live.workspace.join("beta.txt"), "valor=220").unwrap();
+        let (history, error, approvals, started) = run_in_mode(
+            &live,
+            "Use a ferramenta delegate_task duas vezes, na mesma resposta, para passar a dois \
+             auxiliares: um lê o arquivo alfa.txt e outro lê o arquivo beta.txt, cada um dizendo \
+             quanto vale `valor` no arquivo dele. Não leia os arquivos você mesmo. No fim \
+             responda só com: alfa=<valor> beta=<valor>",
+            PermissionMode::Automatic,
+            "deny",
+        );
+        let _ = std::fs::remove_dir_all(&live.workspace);
+
+        assert!(error.is_none(), "{error:?}");
+        // O auxiliar só lê: nada pede confirmação.
+        assert_eq!(approvals, 0);
+        assert_eq!(
+            started
+                .iter()
+                .filter(|name| *name == "delegate_task")
+                .count(),
+            2,
+            "{started:?}"
+        );
+        let answer = final_text(&history);
+        assert!(answer.contains("alfa=110"), "resposta final: {answer}");
+        assert!(answer.contains("beta=220"), "resposta final: {answer}");
+        // O caminho dos dois auxiliares ficou guardado, e a conversa do assistente
+        // recebeu as respostas, não as leituras.
+        let traces: Vec<&HelperTrace> = history
+            .iter()
+            .flat_map(|turn| turn.helper_traces.iter())
+            .collect();
+        assert_eq!(traces.len(), 2, "{traces:?}");
+        for trace in traces {
+            assert!(!trace.steps.is_empty() && trace.tokens > 0, "{trace:?}");
+        }
+        let leaked = history
+            .iter()
+            .flat_map(Turn::tool_results)
+            .any(|(_, content, _)| content.contains("caracteres no total)"));
+        assert!(
+            !leaked,
+            "a leitura do auxiliar vazou para a conversa do assistente"
+        );
+        let mut repaired = history.clone();
+        assert!(!crate::model::repair_history(&mut repaired));
+    }
+
+    /// Um auxiliar de verdade lê uma página da web sem o navegador embutido.
+    #[test]
+    #[ignore]
+    fn a_helper_reads_a_page_of_the_web() {
+        let Some(live) = setup() else {
+            return;
+        };
+        let (history, error, approvals, started) = run_in_mode(
+            &live,
+            "Use a ferramenta delegate_task para passar a um auxiliar a tarefa de abrir a página \
+             https://example.com/ e dizer qual é o primeiro título dela. Não use o navegador. \
+             No fim responda só com o título que o auxiliar trouxe.",
+            PermissionMode::Automatic,
+            "deny",
+        );
+        let _ = std::fs::remove_dir_all(&live.workspace);
+
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(approvals, 0);
+        assert_eq!(
+            started
+                .iter()
+                .filter(|name| *name == "delegate_task")
+                .count(),
+            1,
+            "{started:?}"
+        );
+        assert!(
+            final_text(&history).contains("example domain"),
+            "resposta final: {}",
+            final_text(&history)
+        );
+        let traces: Vec<&HelperTrace> = history
+            .iter()
+            .flat_map(|turn| turn.helper_traces.iter())
+            .collect();
+        assert_eq!(traces.len(), 1, "{traces:?}");
+        assert!(
+            traces[0]
+                .steps
+                .iter()
+                .any(|step| step.summary.contains("Ler a página")),
+            "{traces:?}"
+        );
     }
 
     /// O loop completo com um modelo local (Ollama aberto na máquina). O modelo

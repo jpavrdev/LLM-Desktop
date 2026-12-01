@@ -15,6 +15,8 @@ interface e o conjunto de recursos foram inspirados no Claude Desktop.
 - lê arquivos de qualquer pasta do computador e cria e edita arquivos na pasta de trabalho
 - roda comandos PowerShell na pasta de trabalho, por exemplo para executar scripts Python
 - segue skills no formato do Claude (uma pasta com um `SKILL.md`)
+- passa tarefas de leitura a auxiliares: até três trabalham ao mesmo tempo, sem ver a conversa, e
+  devolvem só o resultado
 - abre um navegador ao lado da conversa, em que o assistente abre sites, lê páginas, clica
   em links e preenche formulários
 - mostra o uso do plano da Z.ai: limites da janela de 5 horas e da semana, quando reiniciam
@@ -99,6 +101,34 @@ Cada conversa da lista tem um botão "…". Ele abre um menu com duas opções:
   como uso recente. No menu, a opção passa a ser "Desafixar".
 - **Apagar:** abre a janela "Excluir conversa?", que espera a confirmação. Apagar remove a
   conversa deste computador; o que já foi enviado ao modelo não volta.
+
+### Auxiliares
+
+Quando uma tarefa pede ler muita coisa, o assistente pode passar partes dela a auxiliares. Cada
+um trabalha sozinho, sem ver a conversa, e devolve só a resposta. Assim a conversa não enche com
+dezenas de arquivos ou páginas, e leituras independentes vão em paralelo.
+
+O assistente decide quando usar. Para pedir, escreva algo como "use auxiliares para..." ou
+"pesquise com três auxiliares". Na conversa, cada um aparece como uma linha compacta: o título da
+tarefa, o que ele está lendo naquele momento e, no fim, quantas leituras fez e quanto demorou.
+Clique na linha para ver a tarefa, o caminho dele e a resposta.
+
+O que um auxiliar faz é de leitura apenas:
+
+- lista pastas e lê arquivos, de qualquer lugar, com as mesmas regras de arquivo do assistente
+- lê páginas da web por um pedido simples, com os links do resultado. O navegador embutido é um
+  só e fica com o assistente
+- não grava, não roda comandos, não clica em sites e não faz perguntas. Por isso nunca pede
+  confirmação
+- não lê arquivo de chaves e senhas. Se for preciso, o assistente lê, com a confirmação de sempre
+
+Página feita com JavaScript pode voltar quase vazia por esse caminho. O auxiliar avisa, e o
+assistente pode abrir a página no navegador embutido.
+
+Limites: até três auxiliares ao mesmo tempo, até 12 por resposta e 25 rodadas de ferramenta para
+cada um. Cada auxiliar é uma conversa inteira com o modelo, então gasta tokens como uma. Use para
+leituras grandes, não para abrir um ou dois arquivos. Auxiliares usam o mesmo modelo do
+assistente e só existem com o conjunto completo de ferramentas.
 
 ### Limite de contexto
 
@@ -301,6 +331,8 @@ src/
   sse.rs        leitor do formato de streaming
   browser.rs    comandos do navegador e os scripts que agem na página
   tools.rs      ferramentas de arquivo, comando e navegador
+  helper.rs     auxiliares a quem o assistente passa tarefas de leitura
+  fetch.rs      leitura de páginas da web sem o navegador embutido
   usage.rs      limites e consumo do plano
   skills.rs     carrega as skills
   extract.rs    extrai texto de PDF, DOCX, PPTX, XLSX e texto
@@ -326,17 +358,20 @@ scripts/       utilitários de teste
 
 O loop do agente roda em uma thread separada da interface e se comunica com ela por um canal.
 O navegador é um WebView2 preso a um retângulo da janela; o agente manda comandos para a
-thread da interface e espera a resposta.
+thread da interface e espera a resposta. Cada auxiliar é uma thread do lado do agente, com a
+própria conversa com o modelo: o assistente só recebe a resposta dele.
 
 ## Testes
 
 ```
-cargo test                            # testes rápidos, sem rede
-cargo test -- --ignored --nocapture   # testes contra os serviços de verdade
+cargo test                                        # testes rápidos, sem rede
+cargo test -- --ignored --nocapture --test-threads=1   # testes contra os serviços de verdade
 ```
 
 Os testes contra a Z.ai leem a chave do `config.json`, trabalham numa pasta temporária e
-gastam cota do plano. Os dos modelos locais rodam quando há um Ollama aberto com algum modelo
+gastam cota do plano. Rode-os um de cada vez: em paralelo, a Z.ai recusa com limite de
+requisições. A delegação a auxiliares tem teste sem rede, em que um servidor de mentira faz o
+papel do modelo. Os dos modelos locais rodam quando há um Ollama aberto com algum modelo
 instalado; `GLM_DESKTOP_LOCAL_MODEL` escolhe o modelo e `GLM_DESKTOP_LOCAL_URL` aponta para
 outro servidor. Um último teste chama os oito serviços de outras IAs com uma chave que não
 existe, para conferir que cada um recusa e o programa avisa; não gasta nada.
@@ -354,4 +389,4 @@ existe, para conferir que cada um recusa e o programa avisa; não gasta nada.
   foi testado
 - dos outros serviços de IA, só foi conferido o endereço e a recusa de chave inválida. Não
   houve conversa de verdade com eles
-- a interface quase não tem teste automático: só o hover e o clique dos itens de menu, dos botões de texto e da lista de conversas
+- a interface quase não tem teste automático: só o hover e o clique dos itens de menu, dos botões de texto, da lista de conversas e das linhas de auxiliares

@@ -34,7 +34,63 @@ pub enum Item {
         /// `None` enquanto executa.
         output: Option<String>,
         is_error: bool,
+        /// Numa chamada de `delegate_task`, o que o auxiliar já fez.
+        helper: Option<HelperView>,
     },
+}
+
+/// O que um auxiliar fez, ou está fazendo, numa chamada de `delegate_task`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HelperView {
+    /// Cada ferramenta que ele usou, na ordem. A última pode ainda estar rodando.
+    pub steps: Vec<HelperStepView>,
+    /// Preenchidos quando ele terminou.
+    pub elapsed_ms: Option<u64>,
+    pub tokens: Option<u64>,
+}
+
+impl HelperView {
+    /// Começa um passo (a ferramenta está rodando).
+    pub fn begin(&mut self, summary: String) {
+        self.steps.push(HelperStepView {
+            summary,
+            running: true,
+            is_error: false,
+        });
+    }
+
+    /// Encerra o passo em andamento, que é sempre o último.
+    pub fn end(&mut self, is_error: bool) {
+        if let Some(last) = self.steps.last_mut() {
+            last.running = false;
+            last.is_error = is_error;
+        }
+    }
+
+    /// Do que ficou guardado na conversa, quando ela é recarregada.
+    pub fn saved(trace: &crate::model::HelperTrace) -> Self {
+        HelperView {
+            steps: trace
+                .steps
+                .iter()
+                .map(|step| HelperStepView {
+                    summary: step.summary.clone(),
+                    running: false,
+                    is_error: step.is_error,
+                })
+                .collect(),
+            elapsed_ms: Some(trace.elapsed_ms),
+            tokens: Some(trace.tokens),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperStepView {
+    pub summary: String,
+    /// Ainda está rodando.
+    pub running: bool,
+    pub is_error: bool,
 }
 
 /// Pedido do agente esperando uma decisão do usuário.
@@ -104,6 +160,12 @@ pub fn items_from_history(messages: &[Turn]) -> Vec<Item> {
                     }
                     let (output, is_error) = find_result(messages, index, &id);
                     let summary = tools::summarize(&name, &input);
+                    // Numa delegação, o caminho do auxiliar ficou guardado junto do resultado.
+                    let helper = (name == crate::helper::TOOL)
+                        .then(|| find_trace(messages, index, &id))
+                        .flatten()
+                        .as_ref()
+                        .map(HelperView::saved);
                     items.push(Item::Tool {
                         id,
                         name,
@@ -111,12 +173,24 @@ pub fn items_from_history(messages: &[Turn]) -> Vec<Item> {
                         input,
                         output: Some(output),
                         is_error,
+                        helper,
                     });
                 }
             }
         }
     }
     items
+}
+
+/// Procura, nos turnos de usuário seguintes, o registro do auxiliar de uma
+/// chamada de `delegate_task`.
+fn find_trace(messages: &[Turn], from: usize, id: &str) -> Option<crate::model::HelperTrace> {
+    messages.iter().skip(from + 1).find_map(|turn| {
+        turn.helper_traces
+            .iter()
+            .find(|trace| trace.tool_use_id == id)
+            .cloned()
+    })
 }
 
 /// Procura o resultado de uma chamada nos turnos de usuário seguintes.
@@ -178,6 +252,39 @@ pub fn finish_tool(live: &mut [Item], id: &str, output: &str, is_error: bool) {
             *flag = is_error;
         }
     }
+}
+
+/// Um auxiliar começou a usar uma ferramenta: entra como passo em andamento
+/// na linha da delegação que o criou.
+pub fn helper_begin(live: &mut [Item], id: &str, summary: String) {
+    if let Some(helper) = helper_of(live, id) {
+        helper.begin(summary);
+    }
+}
+
+pub fn helper_end(live: &mut [Item], id: &str, is_error: bool) {
+    if let Some(helper) = helper_of(live, id) {
+        helper.end(is_error);
+    }
+}
+
+pub fn helper_finished(live: &mut [Item], id: &str, elapsed_ms: u64, tokens: u64) {
+    if let Some(helper) = helper_of(live, id) {
+        helper.elapsed_ms = Some(elapsed_ms);
+        helper.tokens = Some(tokens);
+    }
+}
+
+/// O que o auxiliar já fez na linha da delegação `id`.
+fn helper_of<'a>(live: &'a mut [Item], id: &str) -> Option<&'a mut HelperView> {
+    live.iter_mut().rev().find_map(|item| match item {
+        Item::Tool {
+            id: tool_id,
+            helper: helper @ Some(_),
+            ..
+        } if tool_id == id => helper.as_mut(),
+        _ => None,
+    })
 }
 
 pub fn render(ui: &mut Ui, items: &[Item]) {
@@ -296,6 +403,7 @@ fn activity_block(ui: &mut Ui, items: &[Item], index: &mut usize) {
                         input,
                         output,
                         is_error,
+                        helper,
                         ..
                     } => {
                         let running = output.is_none();
@@ -308,15 +416,33 @@ fn activity_block(ui: &mut Ui, items: &[Item], index: &mut usize) {
                         let input = input.clone();
                         let output = output.clone();
                         let name = name.clone();
+                        let helper = helper.clone();
+                        // Numa delegação, a linha diz o que o auxiliar fez, não
+                        // como foi a chamada.
+                        let label = match &helper {
+                            Some(helper) => helper_label(summary, helper),
+                            None => summary.clone(),
+                        };
                         activity_row(
                             ui,
                             id,
-                            summary,
+                            &label,
                             state,
                             failed,
                             first,
                             position == last,
                             |ui| {
+                                if let Some(helper) = &helper {
+                                    helper_body(
+                                        ui,
+                                        &input,
+                                        helper,
+                                        output.as_deref(),
+                                        failed,
+                                        start + position,
+                                    );
+                                    return;
+                                }
                                 ui.add_space(2.0);
                                 ui.horizontal(|ui| {
                                     ui.add_space(30.0);
@@ -373,6 +499,124 @@ fn activity_block(ui: &mut Ui, items: &[Item], index: &mut usize) {
                 }
             }
         });
+}
+
+/// O texto da linha de uma delegação. Enquanto o auxiliar trabalha, diz o que
+/// ele está lendo; no fim, quantas leituras fez e quanto demorou.
+fn helper_label(title: &str, helper: &HelperView) -> String {
+    let Some(elapsed_ms) = helper.elapsed_ms else {
+        return match helper.steps.last().filter(|step| step.running) {
+            Some(step) => format!("{title} · {}", step.summary),
+            None => title.to_string(),
+        };
+    };
+    let reads = match helper.steps.len() {
+        0 => String::new(),
+        1 => " · 1 leitura".to_string(),
+        count => format!(" · {count} leituras"),
+    };
+    format!("{title}{reads} · {}", duration_text(elapsed_ms))
+}
+
+/// O que aparece ao abrir a linha de uma delegação: a tarefa, o caminho do
+/// auxiliar e a resposta dele.
+fn helper_body(
+    ui: &mut Ui,
+    input: &Value,
+    helper: &HelperView,
+    output: Option<&str>,
+    failed: bool,
+    id: usize,
+) {
+    fn caption(ui: &mut Ui, text: String) {
+        ui.horizontal(|ui| {
+            ui.add_space(30.0);
+            ui.label(theme::label(text, 12.0, theme::FAINT));
+        });
+    }
+
+    ui.add_space(2.0);
+    // A tarefa em texto corrido: o resto da chamada não diz nada ao usuário.
+    caption(ui, "Tarefa".to_string());
+    framed_text(
+        ui,
+        &clip(input["tarefa"].as_str().unwrap_or(""), MAX_INPUT_SHOWN),
+        "tarefa",
+        id,
+        false,
+    );
+
+    for step in &helper.steps {
+        helper_step_row(ui, step);
+    }
+    if let (Some(elapsed_ms), Some(tokens)) = (helper.elapsed_ms, helper.tokens) {
+        caption(
+            ui,
+            format!(
+                "{} · {} tokens",
+                duration_text(elapsed_ms),
+                crate::usage::thousands(tokens)
+            ),
+        );
+    }
+
+    caption(
+        ui,
+        if failed {
+            "Resposta (erro)"
+        } else {
+            "Resposta"
+        }
+        .to_string(),
+    );
+    match output {
+        Some(text) => framed_text(ui, &clip(text, MAX_OUTPUT_SHOWN), "saida", id, failed),
+        None => {
+            // Ainda sem nenhum passo, está decidindo por onde começar.
+            let waiting = if helper.steps.is_empty() {
+                "pensando…"
+            } else {
+                "trabalhando…"
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(30.0);
+                ui.spinner();
+                ui.label(theme::label(waiting, 13.0, theme::MUTED));
+            });
+        }
+    }
+    ui.add_space(4.0);
+}
+
+/// Um passo do auxiliar: o estado à esquerda e o resumo da ferramenta.
+fn helper_step_row(ui: &mut Ui, step: &HelperStepView) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width() - 14.0, 22.0), Sense::hover());
+    let y = rect.center().y;
+    let painter = ui.painter();
+    let center = pos2(rect.left() + 44.0, y);
+    if step.running {
+        icons::pulse(painter, center, theme::ACCENT, ui.input(|i| i.time));
+    } else if step.is_error {
+        icons::cross(painter, center, theme::ERROR);
+    } else {
+        icons::check(painter, center, theme::OK);
+    }
+    // O texto é cortado pela margem direita, sem quebrar linha.
+    let clip = Rect::from_min_max(
+        pos2(rect.left() + 60.0, rect.top()),
+        pos2(rect.right(), rect.bottom()),
+    );
+    painter.with_clip_rect(clip).text(
+        pos2(clip.left(), y),
+        Align2::LEFT_CENTER,
+        &step.summary,
+        egui::FontId::proportional(13.0),
+        if step.is_error {
+            theme::ERROR
+        } else {
+            theme::TEXT_2
+        },
+    );
 }
 
 /// Uma linha de atividade: 26 pixels de altura, com o estado à esquerda e uma
@@ -452,11 +696,14 @@ fn activity_row(
     }
 }
 
-/// Modo de teste (GLM_DESKTOP_PREVIA=raciocinio): as linhas de raciocínio
-/// vêm abertas, para dar para conferir o visual delas.
+/// Modo de teste (GLM_DESKTOP_PREVIA=raciocinio ou auxiliares): as linhas de
+/// raciocínio e as delegações vêm abertas, para dar para conferir o visual.
 #[cfg(debug_assertions)]
 fn preview_open() -> bool {
-    std::env::var("GLM_DESKTOP_PREVIA").as_deref() == Ok("raciocinio")
+    matches!(
+        std::env::var("GLM_DESKTOP_PREVIA").as_deref(),
+        Ok("raciocinio" | "auxiliares")
+    )
 }
 
 #[cfg(not(debug_assertions))]
@@ -706,4 +953,227 @@ pub fn render_pending(ui: &mut Ui, pending: &[Pending]) -> Vec<PendingAction> {
         ui.add_space(10.0);
     }
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{HelperStep as SavedStep, HelperTrace};
+    use serde_json::json;
+
+    const TITLE: &str = "Auxiliar: Levantar os números";
+
+    fn delegation(id: &str, helper: HelperView) -> Item {
+        Item::Tool {
+            id: id.to_string(),
+            name: "delegate_task".to_string(),
+            summary: TITLE.to_string(),
+            input: json!({"tarefa": "Leia os arquivos da pasta"}),
+            output: None,
+            is_error: false,
+            helper: Some(helper),
+        }
+    }
+
+    fn view(live: &mut [Item], id: &str) -> HelperView {
+        helper_of(live, id).cloned().expect("a linha da delegação")
+    }
+
+    #[test]
+    fn the_row_of_a_helper_follows_its_steps() {
+        let alone = helper_label(TITLE, &HelperView::default());
+        assert_eq!(alone, TITLE);
+        let mut live = vec![
+            delegation("a", HelperView::default()),
+            delegation("b", HelperView::default()),
+        ];
+
+        // Enquanto lê, a linha diz o que está lendo, cada auxiliar na sua.
+        helper_begin(&mut live, "b", "Ler o arquivo b.txt".to_string());
+        helper_begin(&mut live, "a", "Ler o arquivo a.txt".to_string());
+        assert_eq!(
+            helper_label(TITLE, &view(&mut live, "a")),
+            format!("{TITLE} · Ler o arquivo a.txt")
+        );
+        assert_eq!(
+            helper_label(TITLE, &view(&mut live, "b")),
+            format!("{TITLE} · Ler o arquivo b.txt")
+        );
+        helper_end(&mut live, "a", false);
+        assert_eq!(helper_label(TITLE, &view(&mut live, "a")), TITLE);
+        helper_begin(
+            &mut live,
+            "a",
+            "Ler a página https://exemplo.com".to_string(),
+        );
+        helper_end(&mut live, "a", true);
+        assert_eq!(
+            view(&mut live, "a").steps,
+            [
+                HelperStepView {
+                    summary: "Ler o arquivo a.txt".to_string(),
+                    running: false,
+                    is_error: false,
+                },
+                HelperStepView {
+                    summary: "Ler a página https://exemplo.com".to_string(),
+                    running: false,
+                    is_error: true,
+                },
+            ]
+        );
+
+        // No fim, quantas leituras fez e quanto demorou. O outro não muda.
+        helper_finished(&mut live, "a", 41_200, 18_400);
+        assert_eq!(
+            helper_label(TITLE, &view(&mut live, "a")),
+            format!("{TITLE} · 2 leituras · 42 s")
+        );
+        assert_eq!(
+            helper_label(TITLE, &view(&mut live, "b")),
+            format!("{TITLE} · Ler o arquivo b.txt")
+        );
+        finish_tool(&mut live, "a", "resposta", false);
+        let Item::Tool { output, helper, .. } = &live[0] else {
+            panic!("esperava uma ferramenta")
+        };
+        assert_eq!(output.as_deref(), Some("resposta"));
+        assert_eq!(helper.as_ref().unwrap().tokens, Some(18_400));
+
+        // Passos de uma chamada comum não têm onde entrar.
+        helper_begin(&mut live, "desconhecida", "qualquer".to_string());
+        assert_eq!(view(&mut live, "a").steps.len(), 2);
+    }
+
+    #[test]
+    fn a_saved_delegation_shows_the_path_of_the_helper() {
+        let turn = |role, content, helper_traces| Turn {
+            role,
+            content,
+            attachments: Vec::new(),
+            usage: None,
+            thinking_ms: None,
+            helper_traces,
+        };
+        let history = vec![
+            turn(Role::Assistant, vec![], Vec::new()),
+            turn(
+                Role::Assistant,
+                vec![
+                    Block::ToolUse {
+                        id: "t1".to_string(),
+                        name: "delegate_task".to_string(),
+                        input: json!({"tarefa": "Leia os relatórios e some as vendas"}),
+                    },
+                    Block::ToolUse {
+                        id: "t2".to_string(),
+                        name: "read_file".to_string(),
+                        input: json!({"path": "a.txt"}),
+                    },
+                ],
+                Vec::new(),
+            ),
+            turn(
+                Role::User,
+                vec![
+                    Block::ToolResult {
+                        tool_use_id: "t1".to_string(),
+                        content: "resposta".to_string(),
+                        is_error: false,
+                    },
+                    Block::ToolResult {
+                        tool_use_id: "t2".to_string(),
+                        content: "conteúdo".to_string(),
+                        is_error: false,
+                    },
+                ],
+                vec![HelperTrace {
+                    tool_use_id: "t1".to_string(),
+                    steps: vec![SavedStep {
+                        summary: "Ler o arquivo a.txt".to_string(),
+                        is_error: false,
+                    }],
+                    elapsed_ms: 1_500,
+                    tokens: 900,
+                }],
+            ),
+        ];
+        let items = items_from_history(&history);
+        let tools: Vec<&Item> = items
+            .iter()
+            .filter(|item| matches!(item, Item::Tool { .. }))
+            .collect();
+        let [Item::Tool {
+            helper,
+            summary,
+            output,
+            ..
+        }, Item::Tool { helper: plain, .. }] = &tools[..]
+        else {
+            panic!("esperava duas ferramentas: {tools:?}")
+        };
+        let helper = helper
+            .as_ref()
+            .expect("a delegação traz o caminho do auxiliar");
+        assert_eq!(helper.steps.len(), 1);
+        assert_eq!(
+            helper_label(summary, helper),
+            format!("{summary} · 1 leitura · 2 s")
+        );
+        assert_eq!(output.as_deref(), Some("resposta"));
+        // O resumo vem da tarefa, e não do título de mentira do teste.
+        assert!(
+            summary.starts_with("Auxiliar: Leia os relatórios"),
+            "{summary}"
+        );
+        assert!(plain.is_none(), "chamada comum não tem auxiliar");
+    }
+
+    #[test]
+    fn an_old_conversation_without_the_record_still_opens() {
+        // Conversa salva antes de existirem os auxiliares: carrega, sem registro.
+        let saved = r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1",
+            "content":"x","is_error":false}],"attachments":[]}"#;
+        let turn: Turn = serde_json::from_str(saved).unwrap();
+        assert!(turn.helper_traces.is_empty());
+        // O que foi guardado não entra na conversa que o modelo recebe.
+        let mut with_record = turn.clone();
+        with_record.helper_traces.push(HelperTrace {
+            tool_use_id: "t1".to_string(),
+            steps: vec![SavedStep {
+                summary: "Ler o arquivo a.txt".to_string(),
+                is_error: false,
+            }],
+            elapsed_ms: 1,
+            tokens: 1,
+        });
+        let saved = serde_json::to_string(&with_record).unwrap();
+        assert!(saved.contains("helper_traces"), "o registro é salvo");
+        assert!(
+            !with_record.to_api().to_string().contains("Ler o arquivo"),
+            "mas não vai para o modelo"
+        );
+        let reloaded: Turn = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded.helper_traces.len(), 1);
+        // Sem registro, a linha de uma delegação mostra só o título.
+        let call = Turn {
+            role: Role::Assistant,
+            content: vec![Block::ToolUse {
+                id: "t1".to_string(),
+                name: "delegate_task".to_string(),
+                input: json!({"tarefa": "qualquer"}),
+            }],
+            attachments: Vec::new(),
+            usage: None,
+            thinking_ms: None,
+            helper_traces: Vec::new(),
+        };
+        let items = items_from_history(&[call, turn]);
+        let Some(Item::Tool { helper, .. }) =
+            items.iter().find(|item| matches!(item, Item::Tool { .. }))
+        else {
+            panic!("esperava uma ferramenta: {items:?}")
+        };
+        assert!(helper.is_none());
+    }
 }

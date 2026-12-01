@@ -469,6 +469,7 @@ mod live_tests {
             attachments: Vec::new(),
             usage: None,
             thinking_ms: None,
+            helper_traces: Vec::new(),
         }
     }
 

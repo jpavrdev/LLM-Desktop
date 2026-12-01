@@ -81,6 +81,32 @@ pub struct Turn {
     /// turnos do assistente que trouxeram raciocínio).
     #[serde(default)]
     pub thinking_ms: Option<u64>,
+    /// O que os auxiliares fizeram nas chamadas deste turno. Só para exibir
+    /// quando a conversa é recarregada: não vai para o modelo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helper_traces: Vec<HelperTrace>,
+}
+
+/// Uma ferramenta que um auxiliar usou, como fica guardada na conversa.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperStep {
+    pub summary: String,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+/// O que um auxiliar fez numa chamada de `delegate_task`: as ferramentas que
+/// usou, quanto demorou e quantos tokens gastou. O modelo só recebe a resposta
+/// final dele; isto é para o usuário poder conferir o caminho.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelperTrace {
+    pub tool_use_id: String,
+    #[serde(default)]
+    pub steps: Vec<HelperStep>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub tokens: u64,
 }
 
 impl Turn {
@@ -232,6 +258,7 @@ pub fn repair_history(messages: &mut Vec<Turn>) -> bool {
                             attachments: Vec::new(),
                             usage: None,
                             thinking_ms: None,
+                            helper_traces: Vec::new(),
                         },
                     );
                     changed = true;

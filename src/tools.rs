@@ -158,8 +158,8 @@ pub fn definitions() -> Vec<Value> {
 }
 
 /// As ferramentas que um modelo recebe, conforme o quanto ele acompanha. As
-/// do navegador e a das skills só entram em [`ToolsMode::All`]; os modelos
-/// pequenos se perdem com elas.
+/// do navegador, a das skills e a dos auxiliares só entram em
+/// [`ToolsMode::All`]; os modelos pequenos se perdem com elas.
 pub fn definitions_for(mode: ToolsMode) -> Vec<Value> {
     match mode {
         ToolsMode::None => Vec::new(),
@@ -167,15 +167,39 @@ pub fn definitions_for(mode: ToolsMode) -> Vec<Value> {
         ToolsMode::All => {
             let mut tools = core_definitions();
             tools.push(skill_definition());
+            tools.push(delegate_definition());
             tools.extend(browser_definitions());
             tools
         }
     }
 }
 
+/// As ferramentas de um auxiliar (ver `helper`): só leitura, e sem navegador
+/// embutido, que é um só e fica com o assistente principal.
+pub fn helper_definitions() -> Vec<Value> {
+    vec![
+        list_dir_definition(),
+        read_file_definition(),
+        fetch_definition(),
+    ]
+}
+
+/// Ferramentas que um auxiliar pode usar.
+pub const HELPER_TOOLS: [&str; 3] = ["list_dir", "read_file", "fetch_page"];
+
 fn core_definitions() -> Vec<Value> {
     vec![
-        tool(
+        list_dir_definition(),
+        read_file_definition(),
+        write_file_definition(),
+        edit_file_definition(),
+        run_command_definition(),
+        ask_user_definition(),
+    ]
+}
+
+fn list_dir_definition() -> Value {
+    tool(
             "list_dir",
             "Lista o conteúdo de uma pasta (subpastas primeiro). Use para conhecer a estrutura antes de ler ou criar arquivos.",
             json!({
@@ -184,8 +208,11 @@ fn core_definitions() -> Vec<Value> {
                     "path": {"type": "string", "description": "Caminho relativo à pasta de trabalho, ou completo (C:\\...) para outra pasta. Vazio = a própria pasta de trabalho."}
                 }
             }),
-        ),
-        tool(
+        )
+}
+
+fn read_file_definition() -> Value {
+    tool(
             "read_file",
             "Lê um arquivo de texto, PDF, Word (.docx), PowerPoint (.pptx) ou Excel (.xlsx) e devolve o conteúdo como texto.",
             json!({
@@ -197,34 +224,43 @@ fn core_definitions() -> Vec<Value> {
                 },
                 "required": ["path"]
             }),
-        ),
-        tool(
-            "write_file",
-            "Cria ou substitui um arquivo de texto com o conteúdo informado.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Caminho do arquivo: relativo à pasta de trabalho, ou completo (C:\\...). Pastas intermediárias são criadas. Fora da pasta de trabalho, o usuário confirma."},
-                    "content": {"type": "string", "description": "Conteúdo completo do arquivo."}
-                },
-                "required": ["path", "content"]
-            }),
-        ),
-        tool(
-            "edit_file",
-            "Altera um trecho de um arquivo de texto, substituindo `old_string` por `new_string`.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Caminho do arquivo: relativo à pasta de trabalho, ou completo (C:\\...)."},
-                    "old_string": {"type": "string", "description": "Trecho exato a substituir. Deve aparecer uma única vez no arquivo, a não ser que replace_all seja true."},
-                    "new_string": {"type": "string", "description": "Novo trecho."},
-                    "replace_all": {"type": "boolean", "description": "Substitui todas as ocorrências. Opcional."}
-                },
-                "required": ["path", "old_string", "new_string"]
-            }),
-        ),
-        tool(
+        )
+}
+
+fn write_file_definition() -> Value {
+    tool(
+        "write_file",
+        "Cria ou substitui um arquivo de texto com o conteúdo informado.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Caminho do arquivo: relativo à pasta de trabalho, ou completo (C:\\...). Pastas intermediárias são criadas. Fora da pasta de trabalho, o usuário confirma."},
+                "content": {"type": "string", "description": "Conteúdo completo do arquivo."}
+            },
+            "required": ["path", "content"]
+        }),
+    )
+}
+
+fn edit_file_definition() -> Value {
+    tool(
+        "edit_file",
+        "Altera um trecho de um arquivo de texto, substituindo `old_string` por `new_string`.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Caminho do arquivo: relativo à pasta de trabalho, ou completo (C:\\...)."},
+                "old_string": {"type": "string", "description": "Trecho exato a substituir. Deve aparecer uma única vez no arquivo, a não ser que replace_all seja true."},
+                "new_string": {"type": "string", "description": "Novo trecho."},
+                "replace_all": {"type": "boolean", "description": "Substitui todas as ocorrências. Opcional."}
+            },
+            "required": ["path", "old_string", "new_string"]
+        }),
+    )
+}
+
+fn run_command_definition() -> Value {
+    tool(
             "run_command",
             "Executa um comando PowerShell com a pasta de trabalho como pasta atual. Serve para rodar scripts (por exemplo Python) e instalar bibliotecas que a tarefa precise.",
             json!({
@@ -234,8 +270,11 @@ fn core_definitions() -> Vec<Value> {
                 },
                 "required": ["command"]
             }),
-        ),
-        tool(
+        )
+}
+
+fn ask_user_definition() -> Value {
+    tool(
             "ask_user",
             "Faz uma pergunta ao usuário e espera a resposta. Use quando faltar uma informação que só ele pode dar.",
             json!({
@@ -245,8 +284,47 @@ fn core_definitions() -> Vec<Value> {
                 },
                 "required": ["question"]
             }),
-        ),
-    ]
+    )
+}
+
+/// Passar uma tarefa a um auxiliar. Só no modo completo: os modelos pequenos
+/// não acertam escrever a tarefa para outro agente.
+fn delegate_definition() -> Value {
+    tool(
+        "delegate_task",
+        "Passa uma tarefa a um auxiliar, que trabalha sozinho, sem ver esta conversa, e devolve só a \
+         resposta final. O auxiliar só lê: lista pastas, lê arquivos e lê páginas da web; não grava, \
+         não roda comandos e não pergunta ao usuário. Use quando a tarefa pedir ler muita coisa \
+         (dezenas de arquivos, várias pastas ou páginas) e você precisar apenas do resultado. \
+         Escreva a tarefa completa: objetivo, onde procurar e o que devolver. Para trabalhos \
+         independentes, faça uma chamada para cada um na mesma resposta: até três rodam ao mesmo \
+         tempo. Para ler um ou dois arquivos, leia diretamente.",
+        json!({
+            "type": "object",
+            "properties": {
+                "tarefa": {"type": "string", "description": "A tarefa completa, como uma mensagem para alguém que não viu a conversa."}
+            },
+            "required": ["tarefa"]
+        }),
+    )
+}
+
+/// Ler uma página da web por um pedido simples, sem o navegador embutido.
+/// Só os auxiliares recebem esta ferramenta.
+fn fetch_definition() -> Value {
+    tool(
+        "fetch_page",
+        "Lê uma página da web por um pedido simples, sem abrir o navegador, e devolve o texto dela \
+         com os links numerados. Texto solto vira busca. Páginas feitas com JavaScript podem voltar \
+         quase vazias: nesse caso, diga isso na resposta.",
+        json!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Endereço completo, começando com https://, ou os termos de uma busca."}
+            },
+            "required": ["url"]
+        }),
+    )
 }
 
 /// Carregar uma skill. Só no modo completo: depende da lista de skills no
@@ -356,6 +434,17 @@ pub fn summarize(name: &str, input: &Value) -> String {
         }
         "load_skill" => format!("Carregar a skill {}", text("skill")),
         "ask_user" => "Fazer uma pergunta".to_string(),
+        // O título da linha é a primeira linha da tarefa; o que o auxiliar fez
+        // entra depois, na própria linha (ver `helper_label`, na interface).
+        "delegate_task" => {
+            let first_line = text("tarefa").lines().next().unwrap_or("").to_string();
+            if first_line.is_empty() {
+                "Passar uma tarefa a um auxiliar".to_string()
+            } else {
+                format!("Auxiliar: {}", clip(&first_line, 64))
+            }
+        }
+        "fetch_page" => format!("Ler a página {}", clip(&text("url"), 90)),
         "browser_open" => format!("Abrir no navegador {}", clip(&text("url"), 90)),
         "browser_read" => "Ler a página aberta no navegador".to_string(),
         "browser_back" => "Voltar à página anterior do navegador".to_string(),
@@ -385,7 +474,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
     }
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     let text = text.trim();
     if text.chars().count() <= max {
         text.to_string()
@@ -409,6 +498,7 @@ pub fn execute(ctx: &ToolContext, name: &str, input: &Value) -> Result<String, S
         "edit_file" => edit_file(ctx, input),
         "run_command" => run_command(ctx, input),
         "load_skill" => load_skill(ctx, input),
+        "fetch_page" => crate::fetch::read(input["url"].as_str().unwrap_or("")),
         other => Err(format!("Ferramenta desconhecida: `{other}`")),
     }
 }
@@ -938,11 +1028,42 @@ mod tests {
         );
         let all = names(definitions_for(ToolsMode::All));
         assert!(all.contains(&"load_skill".to_string()));
+        assert!(all.contains(&"delegate_task".to_string()));
         assert_eq!(all, names(definitions()));
         if cfg!(windows) {
             assert!(all.contains(&"browser_open".to_string()));
-            assert_eq!(all.len(), 12);
+            assert_eq!(all.len(), 13);
         }
+        // O assistente não recebe a leitura de páginas por pedido: ela é dos
+        // auxiliares, que não têm o navegador.
+        assert!(!all.contains(&"fetch_page".to_string()));
+        // Auxiliares: só leitura. Nada que grave, rode comandos ou mexa no site.
+        assert_eq!(
+            names(helper_definitions()),
+            ["list_dir", "read_file", "fetch_page"]
+        );
+        for name in HELPER_TOOLS {
+            assert!(!needs_approval(name), "{name}");
+        }
+        // delegate_task também não pede: o auxiliar só lê.
+        assert!(!needs_approval("delegate_task"));
+    }
+
+    #[test]
+    fn summarizes_delegation_and_page_reads() {
+        let task = json!({"tarefa": "Levantar os relatórios de vendas\nda pasta x e somar."});
+        assert_eq!(
+            summarize("delegate_task", &task),
+            "Auxiliar: Levantar os relatórios de vendas"
+        );
+        assert_eq!(
+            summarize("delegate_task", &json!({"tarefa": "  "})),
+            "Passar uma tarefa a um auxiliar"
+        );
+        assert_eq!(
+            summarize("fetch_page", &json!({"url": "https://example.com"})),
+            "Ler a página https://example.com"
+        );
     }
 
     #[test]

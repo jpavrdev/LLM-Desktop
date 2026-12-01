@@ -18,6 +18,7 @@ use crate::agent::{self, Event, Request};
 use crate::api::Client;
 use crate::config::{self, Config, Source, ToolsMode};
 use crate::context;
+use crate::helper;
 use crate::model::{self, Block, Conversation, Role, Turn};
 use crate::openai;
 use crate::providers;
@@ -25,7 +26,7 @@ use crate::skills::{self, Skill};
 use crate::store::{ConversationMeta, Store};
 use crate::tools::{self, ToolContext};
 use crate::usage::{self, UsageReport};
-use chat_view::{Item, Pending};
+use chat_view::{HelperView, Item, Pending};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -397,6 +398,7 @@ impl App {
                     attachments: Vec::new(),
                     usage: None,
                     thinking_ms: Some(8_400),
+                    helper_traces: Vec::new(),
                 };
                 let mut conversation = Conversation::new();
                 conversation.messages.push(turn(
@@ -455,6 +457,7 @@ impl App {
                     attachments: Vec::new(),
                     usage: None,
                     thinking_ms: None,
+                    helper_traces: Vec::new(),
                 });
                 conversation.messages.push(Turn {
                     role: Role::Assistant,
@@ -470,9 +473,122 @@ impl App {
                         ..Default::default()
                     }),
                     thinking_ms: None,
+                    helper_traces: Vec::new(),
                 });
                 conversation.refresh_title();
                 app.current = Some(conversation);
+            }
+            // Delegação a auxiliares, sem gastar tokens: duas terminadas, na
+            // conversa, e duas em andamento, para conferir o visual.
+            Ok("auxiliares") => {
+                let turn = |role, content, helper_traces| Turn {
+                    role,
+                    content,
+                    attachments: Vec::new(),
+                    usage: None,
+                    thinking_ms: None,
+                    helper_traces,
+                };
+                let task = |id: &str, text: &str| Block::ToolUse {
+                    id: id.to_string(),
+                    name: helper::TOOL.to_string(),
+                    input: serde_json::json!({ "tarefa": text }),
+                };
+                let result = |id: &str, text: &str| Block::ToolResult {
+                    tool_use_id: id.to_string(),
+                    content: text.to_string(),
+                    is_error: false,
+                };
+                let trace =
+                    |id: &str, steps: Vec<(&str, bool)>, elapsed_ms, tokens| model::HelperTrace {
+                        tool_use_id: id.to_string(),
+                        steps: steps
+                            .into_iter()
+                            .map(|(summary, is_error)| model::HelperStep {
+                                summary: summary.to_string(),
+                                is_error,
+                            })
+                            .collect(),
+                        elapsed_ms,
+                        tokens,
+                    };
+                let mut conversation = Conversation::new();
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![Block::Text {
+                        text: "Compare as vendas das lojas norte e sul no último trimestre e diga \
+                               qual cresceu mais."
+                            .to_string(),
+                    }],
+                    Vec::new(),
+                ));
+                conversation.messages.push(turn(
+                    Role::Assistant,
+                    vec![
+                        task("h1", "Leia os arquivos de vendas da pasta relatorios/norte (outubro, novembro e dezembro), some o valor de cada mês e devolva os totais."),
+                        task("h2", "Leia os arquivos de vendas da pasta relatorios/sul (outubro, novembro e dezembro), some o valor de cada mês e devolva os totais."),
+                    ],
+                    Vec::new(),
+                ));
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![
+                        result("h1", "Loja norte, totais por mês:\n- outubro: R$ 182.400\n- novembro: R$ 201.150\n- dezembro: R$ 236.900\nFonte: `relatorios/norte/outubro.csv`, `novembro.csv` e `dezembro.csv`."),
+                        result("h2", "Loja sul, totais por mês:\n- outubro: R$ 143.200\n- novembro: R$ 149.800\n- dezembro: R$ 161.300\nFonte: `relatorios/sul/outubro.csv`, `novembro.csv` e `resumo-semanal.csv`. O arquivo `dezembro.csv` não pôde ser lido."),
+                    ],
+                    vec![
+                        trace("h1", vec![("Listar a pasta relatorios/norte", false), ("Ler o arquivo relatorios/norte/outubro.csv", false), ("Ler o arquivo relatorios/norte/novembro.csv", false), ("Ler o arquivo relatorios/norte/dezembro.csv", false)], 38_400, 21_350),
+                        trace("h2", vec![("Listar a pasta relatorios/sul", false), ("Ler o arquivo relatorios/sul/outubro.csv", false), ("Ler o arquivo relatorios/sul/novembro.csv", false), ("Ler o arquivo relatorios/sul/dezembro.csv", true)], 41_100, 19_820),
+                    ],
+                ));
+                conversation.messages.push(turn(
+                    Role::Assistant,
+                    vec![Block::Text {
+                        text: "A **loja norte** cresceu mais: 30% de outubro a dezembro (de R$ 182.400 \
+                               para R$ 236.900), contra 13% da loja sul (de R$ 143.200 para \
+                               R$ 161.300).\n\n| Mês | Norte | Sul |\n|---|---|---|\n| Outubro | \
+                               R$ 182.400 | R$ 143.200 |\n| Novembro | R$ 201.150 | R$ 149.800 |\n| \
+                               Dezembro | R$ 236.900 | R$ 161.300 |\n\nO dezembro da loja sul veio do \
+                               resumo semanal, porque o arquivo do mês não abriu."
+                            .to_string(),
+                    }],
+                    Vec::new(),
+                ));
+                conversation.messages.push(turn(
+                    Role::User,
+                    vec![Block::Text {
+                        text: "Boa. Agora veja o que os sites dizem sobre a loja oeste abrindo em \
+                               fevereiro."
+                            .to_string(),
+                    }],
+                    Vec::new(),
+                ));
+                conversation.refresh_title();
+                app.current = Some(conversation);
+                // Em andamento: um auxiliar na segunda página e outro começando.
+                let step = |summary: &str, running| chat_view::HelperStepView {
+                    summary: summary.to_string(),
+                    running,
+                    is_error: false,
+                };
+                let running = |id: &str, task: &str, steps| Item::Tool {
+                    id: id.to_string(),
+                    name: helper::TOOL.to_string(),
+                    summary: tools::summarize(helper::TOOL, &serde_json::json!({ "tarefa": task })),
+                    input: serde_json::json!({ "tarefa": task }),
+                    output: None,
+                    is_error: false,
+                    helper: Some(HelperView {
+                        steps,
+                        elapsed_ms: None,
+                        tokens: None,
+                    }),
+                };
+                app.live = vec![
+                    running("h3", "Pesquise na web notícias sobre a abertura da loja oeste em fevereiro e resuma data, endereço e o que os sites dizem.", vec![step("Ler a página noticiasilocal.com.br/economia/loja-oeste", false), step("Ler a página portaldavila.com.br/loja-oeste-abre-em-fevereiro", true)]),
+                    running("h4", "Veja no site da empresa a página da loja oeste e traga horário de funcionamento e serviços.", vec![]),
+                ];
+                app.scroll_to_bottom = true;
             }
             Ok("modelo" | "nivel" | "modo" | "ignorar") => {
                 let which = std::env::var("GLM_DESKTOP_PREVIA").unwrap_or_default();
@@ -766,6 +882,7 @@ impl App {
             attachments: names,
             usage: None,
             thinking_ms: None,
+            helper_traces: Vec::new(),
         });
         if first {
             current.refresh_title();
@@ -807,6 +924,8 @@ impl App {
             }
             Event::ToolStarted { id, name, input } => {
                 let summary = tools::summarize(&name, &input);
+                // A linha de uma delegação acompanha o auxiliar passo a passo.
+                let delegated = name == helper::TOOL;
                 self.live.push(Item::Tool {
                     id,
                     name,
@@ -814,9 +933,28 @@ impl App {
                     input,
                     output: None,
                     is_error: false,
+                    helper: delegated.then(HelperView::default),
                 });
                 self.scroll_to_bottom = true;
             }
+            Event::HelperStep {
+                id,
+                name,
+                input,
+                output,
+                is_error,
+            } => match output {
+                // Sem saída, o auxiliar acabou de começar a usar a ferramenta.
+                None => {
+                    chat_view::helper_begin(&mut self.live, &id, tools::summarize(&name, &input))
+                }
+                Some(_) => chat_view::helper_end(&mut self.live, &id, is_error),
+            },
+            Event::HelperFinished {
+                id,
+                elapsed_ms,
+                tokens,
+            } => chat_view::helper_finished(&mut self.live, &id, elapsed_ms, tokens),
             Event::ToolFinished {
                 id,
                 output,
