@@ -12,7 +12,7 @@ interface e o conjunto de recursos foram inspirados no Claude Desktop.
 - usa a IA de outro serviço só com a chave dele: OpenAI, Claude, Gemini, DeepSeek, Groq,
   Mistral, OpenRouter, xAI ou qualquer outro compatível
 - anexa arquivos à conversa: texto, PDF, Word (.docx), PowerPoint (.pptx) e Excel (.xlsx)
-- lê, cria e edita arquivos dentro de uma pasta de trabalho escolhida pelo usuário
+- lê arquivos de qualquer pasta do computador e cria e edita arquivos na pasta de trabalho
 - roda comandos PowerShell na pasta de trabalho, por exemplo para executar scripts Python
 - segue skills no formato do Claude (uma pasta com um `SKILL.md`)
 - abre um navegador ao lado da conversa, em que o assistente abre sites, lê páginas, clica
@@ -69,9 +69,13 @@ copia. Quem quer só modelos locais vai direto em "Gerenciar…", no item Modelo
 quer a IA de outro serviço não precisa da chave da Z.ai: feche esta janela e veja a seção
 Outras IAs, mais abaixo.
 
-Para tarefas com arquivos, escolha uma pasta de trabalho no painel esquerdo. As ferramentas de
-arquivo só leem e alteram o que está dentro dela. Os comandos que o assistente roda não têm esse
-limite: quem os controla é o modo de permissão.
+Não é preciso escolher pasta de trabalho. Sem escolha, vale a sua pasta de usuário, e, quando
+você não diz onde salvar, os arquivos novos ficam em Documentos. Para escolher outra, clique em
+"Pasta de trabalho", no painel esquerdo, ou vá em Configurações.
+
+O assistente lê qualquer pasta do computador sem perguntar. Grava sem perguntar só na pasta de
+trabalho; fora dela, pede confirmação, mesmo no modo Automático. Os comandos que ele roda não
+têm limite de pasta: quem os controla é o modo de permissão.
 
 ## Como usar
 
@@ -128,15 +132,24 @@ O modo de permissão controla quanto o assistente decide sozinho:
 
 | Modo | Comportamento |
 |---|---|
-| Automático (padrão) | grava arquivos e clica em páginas sem perguntar. Pergunta antes de comandos que parecem destrutivos e antes de enviar formulários |
+| Automático (padrão) | grava arquivos da pasta de trabalho e clica em páginas sem perguntar. Pergunta antes de comandos que parecem destrutivos, antes de gravar fora da pasta de trabalho e antes de enviar formulários |
 | Manual | pergunta antes de qualquer alteração |
-| Aceitar edições | cria e edita arquivos sem perguntar. Comandos e ações em sites ainda perguntam |
+| Aceitar edições | cria e edita arquivos da pasta de trabalho sem perguntar. Comandos, ações em sites e gravações fora da pasta ainda perguntam |
 | Planejamento | primeiro lê e apresenta um plano, e só altera depois da aprovação |
 | Ignorar permissões | nunca pergunta |
 
 A detecção de comandos destrutivos no modo Automático usa uma lista de palavras-chave, não
 uma análise do comando. "Ignorar permissões" só liga depois de uma confirmação. O modo vale
 enquanto o programa estiver aberto e volta a Automático na próxima vez.
+
+Em qualquer modo, menos em Ignorar permissões, o assistente também pede confirmação para ler ou
+gravar arquivos de chaves e senhas, como a pasta `.ssh` e o `config.json` deste programa. Ele
+reconhece esses arquivos pelo nome do caminho. A ideia é não mandar uma chave ao modelo sem o
+usuário ver; não é uma trava de segurança.
+
+No pedido de confirmação, "Sempre nesta conversa" aprova a ferramenta até o fim da conversa,
+inclusive para gravar fora da pasta de trabalho. Os arquivos de chaves e senhas voltam a
+perguntar.
 
 Em qualquer modo, o botão à direita da caixa de mensagem interrompe o que estiver rodando.
 

@@ -126,112 +126,173 @@ impl App {
                     .collect();
                 let current_id = self.current.as_ref().map(|c| c.id.clone());
                 let mut row_action: Option<Action> = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("lista-conversas")
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if visible.is_empty() {
-                            let text = if needle.is_empty() {
-                                "Nenhuma conversa ainda."
+                let (_, below_action) = list_and_block_below(
+                    ui,
+                    // De baixo para cima: rodapé, skills e pasta de trabalho.
+                    |ui| {
+                        let mut action: Option<Action> = None;
+
+                        // Rodapé: modelo em uso (o da Z.ai ou um local).
+                        let model = self.cfg.active_label();
+                        if theme::add_button(
+                            ui,
+                            theme::ButtonStyle::Secondary,
+                            egui::Button::new(theme::label(model, 13.5, theme::TEXT_2))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .min_size(vec2(ui.available_width(), 32.0)),
+                            true,
+                        )
+                        .on_hover_text("Modelo e configurações")
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                        {
+                            action = Some(Action::Settings);
+                        }
+
+                        // Skills
+                        ui.add_space(10.0);
+                        let skills: Vec<String> =
+                            self.skills.iter().map(|s| s.name.clone()).collect();
+                        let names = if skills.is_empty() {
+                            "Nenhuma".to_string()
+                        } else {
+                            skills.join(", ")
+                        };
+                        let (rect, response) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 30.0),
+                            Sense::hover(),
+                        );
+                        icons::list(
+                            ui.painter(),
+                            pos2(rect.left() + 15.0, rect.center().y),
+                            theme::TEXT_2,
+                        );
+                        ui.painter().text(
+                            pos2(rect.left() + 32.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            if skills.is_empty() {
+                                "Nenhuma skill".to_string()
                             } else {
-                                "Nenhuma conversa encontrada."
-                            };
-                            ui.add(egui::Label::new(theme::label(text, 13.0, theme::MUTED)));
+                                format!("{} skills", skills.len())
+                            },
+                            egui::FontId::proportional(14.0),
+                            theme::TEXT_2,
+                        );
+                        response.on_hover_text(format!(
+                            "Cada skill é uma pasta com um SKILL.md dentro de `{}`.\nCarregadas: {names}",
+                            self.app_dir.join("skills").display()
+                        ));
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(theme::strong("Skills", 13.0, theme::TEXT)));
+
+                        // Pasta de trabalho
+                        ui.add_space(10.0);
+                        let (name, tip) = match &self.cfg.workspace {
+                            Some(path) => (
+                                folder_label(path),
+                                format!(
+                                    "{}\nO assistente grava aqui sem pedir. Ele lê qualquer pasta do \
+                                     computador; para gravar fora desta, pede confirmação.",
+                                    path.to_string_lossy()
+                                ),
+                            ),
+                            None => (
+                                "Pasta do usuário".to_string(),
+                                format!(
+                                    "Nenhuma pasta escolhida: vale a sua pasta de usuário ({}). O \
+                                     assistente grava ali sem pedir e lê qualquer pasta do \
+                                     computador. Clique para escolher outra.",
+                                    crate::tools::display(&crate::tools::default_workspace())
+                                ),
+                            ),
+                        };
+                        if nav_row(
+                            ui,
+                            |p, c| icons::folder(p, c, theme::TEXT_2),
+                            &name,
+                            false,
+                        )
+                        .on_hover_text(tip)
+                        .clicked()
+                        {
+                            action = Some(Action::PickFolder);
                         }
-                        for meta in &visible {
-                            let _ = conversation_row(
-                                ui,
-                                meta,
-                                current_id.as_deref() == Some(meta.id.as_str()),
-                                &mut row_action,
-                            );
-                        }
-                    });
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(theme::strong(
+                            "Pasta de trabalho",
+                            13.0,
+                            theme::TEXT,
+                        )));
+                        // Um respiro entre a lista de conversas e este bloco.
+                        ui.add_space(8.0);
+
+                        action
+                    },
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("lista-conversas")
+                            .auto_shrink([false; 2])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if visible.is_empty() {
+                                    let text = if needle.is_empty() {
+                                        "Nenhuma conversa ainda."
+                                    } else {
+                                        "Nenhuma conversa encontrada."
+                                    };
+                                    ui.add(egui::Label::new(theme::label(text, 13.0, theme::MUTED)));
+                                }
+                                for meta in &visible {
+                                    let _ = conversation_row(
+                                        ui,
+                                        meta,
+                                        current_id.as_deref() == Some(meta.id.as_str()),
+                                        &mut row_action,
+                                    );
+                                }
+                            });
+                    },
+                );
                 // O que a lista pediu tem prioridade; senão vale o que veio
                 // dos botões de cima.
                 if row_action.is_some() {
                     action = row_action;
+                } else if below_action.is_some() {
+                    action = below_action;
                 }
-
-                // Pasta de trabalho
-                ui.add_space(16.0);
-                ui.add(egui::Label::new(theme::strong(
-                    "Pasta de trabalho",
-                    13.0,
-                    theme::TEXT,
-                )));
-                ui.add_space(4.0);
-                let (name, full) = match &self.cfg.workspace {
-                    Some(path) => (folder_label(path), path.to_string_lossy().into_owned()),
-                    None => ("Escolher pasta…".to_string(), String::new()),
-                };
-                if nav_row(ui, |p, c| icons::folder(p, c, theme::TEXT_2), &name, false)
-                    .on_hover_text(if full.is_empty() {
-                        "Pasta em que o assistente pode ler e criar arquivos"
-                    } else {
-                        &full
-                    })
-                    .clicked()
-                {
-                    action = Some(Action::PickFolder);
-                }
-
-                // Skills
-                ui.add_space(10.0);
-                ui.add(egui::Label::new(theme::strong("Skills", 13.0, theme::TEXT)));
-                ui.add_space(4.0);
-                let skills: Vec<String> = self.skills.iter().map(|s| s.name.clone()).collect();
-                let names = if skills.is_empty() {
-                    "Nenhuma".to_string()
-                } else {
-                    skills.join(", ")
-                };
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                icons::list(
-                    ui.painter(),
-                    pos2(rect.left() + 15.0, rect.center().y),
-                    theme::TEXT_2,
-                );
-                ui.painter().text(
-                    pos2(rect.left() + 32.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    if skills.is_empty() {
-                        "Nenhuma skill".to_string()
-                    } else {
-                        format!("{} skills", skills.len())
-                    },
-                    egui::FontId::proportional(14.0),
-                    theme::TEXT_2,
-                );
-                response.on_hover_text(format!(
-                    "Cada skill é uma pasta com um SKILL.md dentro de `{}`.\nCarregadas: {names}",
-                    self.app_dir.join("skills").display()
-                ));
-
-                // Rodapé: modelo em uso (o da Z.ai ou um local).
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    let model = self.cfg.active_label();
-                    if theme::add_button(
-                        ui,
-                        theme::ButtonStyle::Secondary,
-                        egui::Button::new(theme::label(model, 13.5, theme::TEXT_2))
-                            .corner_radius(egui::CornerRadius::same(10))
-                            .min_size(vec2(ui.available_width(), 32.0)),
-                        true,
-                    )
-                    .on_hover_text("Modelo e configurações")
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                    {
-                        action = Some(Action::Settings);
-                    }
-                });
             });
 
         action
     }
+}
+
+/// Reparte o que sobra de um painel entre uma lista rolável (`list`) e um bloco
+/// fixo embaixo dela (`block`). O bloco entra primeiro, de baixo para cima,
+/// para a lista saber quanto pode ocupar: do jeito contrário, a lista toma a
+/// altura toda e o bloco fica fora da janela.
+fn list_and_block_below<L, B>(
+    ui: &mut Ui,
+    block: impl FnOnce(&mut Ui) -> B,
+    list: impl FnOnce(&mut Ui) -> L,
+) -> (L, B) {
+    let rest = ui.available_rect_before_wrap();
+    let mut below = ui.new_child(
+        UiBuilder::new()
+            .id_salt("bloco-de-baixo")
+            .max_rect(rest)
+            .layout(Layout::bottom_up(Align::Min)),
+    );
+    let block = block(&mut below);
+    let gap = ui.spacing().item_spacing.y;
+    // Janela baixa demais para tudo: a lista some antes do bloco.
+    let top = (below.min_rect().top() - gap).max(rest.top());
+    let mut above = ui.new_child(
+        UiBuilder::new()
+            .id_salt("lista")
+            .max_rect(Rect::from_min_max(rest.min, pos2(rest.right(), top)))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    (list(&mut above), block)
 }
 
 /// Botão redondo sem texto, só com um ícone, centrado em `center`. `salt`
@@ -606,5 +667,79 @@ mod tests {
             matches!(action, Some(Action::TogglePin(ref id)) if id == "c1"),
             "Ao escolher Desafixar: {action:?}"
         );
+    }
+
+    /// Desenha um painel com uma lista de `rows` linhas e um bloco embaixo
+    /// (um rótulo e um botão), e devolve o retângulo da lista, o espaço que
+    /// havia para os dois, o do bloco e o botão.
+    fn panel(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        rows: usize,
+    ) -> (Rect, Rect, Rect, egui::Response) {
+        let screen = vec2(276.0, 600.0);
+        test_ui::pass_sized(ctx, screen, events, |ui| {
+            ui.add_space(120.0);
+            let rest = ui.available_rect_before_wrap();
+            let (list, (block, button)) = list_and_block_below(
+                ui,
+                |ui| {
+                    let button = ui.add(
+                        egui::Button::new("rodapé").min_size(vec2(ui.available_width(), 32.0)),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new("Pasta de trabalho"));
+                    (ui.min_rect(), button)
+                },
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            for index in 0..rows {
+                                ui.label(format!("linha {index}"));
+                            }
+                        })
+                        .inner_rect
+                },
+            );
+            (list, rest, block, button)
+        })
+    }
+
+    /// A lista de conversas não pode tomar a altura toda: a pasta de trabalho,
+    /// as skills e o rodapé ficavam fora da janela, sem dar para ver nem
+    /// clicar.
+    #[test]
+    fn the_list_leaves_room_for_the_block_below() {
+        let ctx = egui::Context::default();
+        let mut first: Option<(Rect, Rect)> = None;
+        for rows in [0, 3, 60] {
+            let (list, rest, block, _) = panel(&ctx, Vec::new(), rows);
+            assert!(list.height() > 100.0, "{rows} linhas: lista {list:?}");
+            // O bloco fica embaixo, dentro do painel.
+            assert!(
+                block.bottom() <= rest.bottom() && block.top() > list.bottom(),
+                "{rows} linhas: bloco {block:?}, lista {list:?}, espaço {rest:?}"
+            );
+            // A lista começa no topo do espaço e termina logo acima do bloco...
+            assert_eq!(list.top(), rest.top(), "{rows} linhas: {list:?}");
+            let gap = block.top() - list.bottom();
+            assert!(gap > 0.0 && gap < 12.0, "{rows} linhas: {list:?} {block:?}");
+            // ...com a mesma altura para poucas ou muitas conversas.
+            if let Some((other_list, other_block)) = first {
+                assert_eq!((list, block), (other_list, other_block), "{rows} linhas");
+            }
+            first = Some((list, block));
+        }
+
+        let (_, _, block, button) = panel(&ctx, Vec::new(), 60);
+        let on_button = button.rect.center();
+        let (list, _, block2, button) = panel(&ctx, test_ui::move_to(on_button), 60);
+        assert_eq!(block, block2);
+        assert!(button.hovered(), "o botão do bloco recebe o ponteiro");
+        // A lista termina antes do bloco, então o clique do bloco é do bloco.
+        assert!(list.bottom() < block.top(), "{list:?} {block:?}");
+        let (_, _, _, button) = panel(&ctx, test_ui::tap(on_button), 60);
+        assert!(button.clicked(), "o botão do bloco recebe o clique");
     }
 }

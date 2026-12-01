@@ -1,13 +1,15 @@
 //! Ferramentas que o modelo pode chamar para trabalhar nos arquivos.
 //!
-//! Tudo acontece dentro da pasta de trabalho escolhida pelo usuário. Escritas e
-//! comandos só rodam depois de aprovados (ver `needs_approval`).
+//! O assistente lê qualquer pasta do computador. A pasta de trabalho é onde
+//! ele cria e altera arquivos sem pedir: para gravar fora dela, ou para mexer
+//! em arquivos de chaves e senhas, ele pede aprovação (ver `requires_approval`
+//! no agente). Comandos são controlados pelo modo de permissão.
 
 use crate::config::ToolsMode;
 use crate::skills::Skill;
 use serde_json::{json, Value};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -135,13 +137,19 @@ fn contains_word(text: &str, part: &str) -> bool {
     })
 }
 
-/// Ferramentas que alteram arquivos, executam código ou agem em um site: pedem
-/// aprovação. Navegar e ler páginas não pedem.
+/// Ferramentas que alteram arquivos, executam código ou agem em um site: podem
+/// pedir aprovação, conforme o modo. Leituras só pedem quando o arquivo é
+/// sensível (chaves e senhas). Navegar e ler páginas não pedem.
 pub fn needs_approval(name: &str) -> bool {
     matches!(
         name,
         "write_file" | "edit_file" | "run_command" | "browser_click" | "browser_type"
     )
+}
+
+/// A pasta que vale quando o usuário não escolheu nenhuma: a pasta dele.
+pub fn default_workspace() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Todas as ferramentas, para o modelo da Z.ai.
@@ -173,7 +181,7 @@ fn core_definitions() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Caminho relativo à pasta de trabalho. Vazio = a própria pasta de trabalho."}
+                    "path": {"type": "string", "description": "Caminho relativo à pasta de trabalho, ou completo (C:\\...) para outra pasta. Vazio = a própria pasta de trabalho."}
                 }
             }),
         ),
@@ -183,7 +191,7 @@ fn core_definitions() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Caminho do arquivo, relativo à pasta de trabalho."},
+                    "path": {"type": "string", "description": "Caminho do arquivo: relativo à pasta de trabalho, ou completo (C:\\...) para outra pasta."},
                     "offset": {"type": "integer", "description": "Primeira linha a ler (começa em 1). Opcional."},
                     "limit": {"type": "integer", "description": "Quantidade de linhas. Opcional."}
                 },
@@ -196,7 +204,7 @@ fn core_definitions() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Caminho do arquivo, relativo à pasta de trabalho. Pastas intermediárias são criadas."},
+                    "path": {"type": "string", "description": "Caminho do arquivo: relativo à pasta de trabalho, ou completo (C:\\...). Pastas intermediárias são criadas. Fora da pasta de trabalho, o usuário confirma."},
                     "content": {"type": "string", "description": "Conteúdo completo do arquivo."}
                 },
                 "required": ["path", "content"]
@@ -208,7 +216,7 @@ fn core_definitions() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Caminho do arquivo, relativo à pasta de trabalho."},
+                    "path": {"type": "string", "description": "Caminho do arquivo: relativo à pasta de trabalho, ou completo (C:\\...)."},
                     "old_string": {"type": "string", "description": "Trecho exato a substituir. Deve aparecer uma única vez no arquivo, a não ser que replace_all seja true."},
                     "new_string": {"type": "string", "description": "Novo trecho."},
                     "replace_all": {"type": "boolean", "description": "Substitui todas as ocorrências. Opcional."}
@@ -218,7 +226,7 @@ fn core_definitions() -> Vec<Value> {
         ),
         tool(
             "run_command",
-            "Executa um comando PowerShell dentro da pasta de trabalho. Serve para rodar scripts (por exemplo Python) e instalar bibliotecas que a tarefa precise.",
+            "Executa um comando PowerShell com a pasta de trabalho como pasta atual. Serve para rodar scripts (por exemplo Python) e instalar bibliotecas que a tarefa precise.",
             json!({
                 "type": "object",
                 "properties": {
@@ -387,17 +395,12 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// Executa uma ferramenta. `ask_user` é tratada pelo agente, não aqui.
+/// Executa uma ferramenta. `ask_user` é tratada pelo agente, não aqui. Aqui não
+/// se decide se a chamada podia: isso é feito antes, em `requires_approval`.
 pub fn execute(ctx: &ToolContext, name: &str, input: &Value) -> Result<String, String> {
     // O navegador não depende da pasta de trabalho.
     if name.starts_with("browser_") {
         return crate::browser::run(ctx.browser.as_ref(), name, input);
-    }
-    if ctx.workspace.as_os_str().is_empty() {
-        return Err(
-            "Não há pasta de trabalho selecionada. Peça ao usuário para escolher uma no painel esquerdo."
-                .to_string(),
-        );
     }
     match name {
         "list_dir" => list_dir(ctx, input),
@@ -430,57 +433,147 @@ fn load_skill(ctx: &ToolContext, input: &Value) -> Result<String, String> {
 }
 
 fn workspace_root(ctx: &ToolContext) -> Result<PathBuf, String> {
-    ctx.workspace.canonicalize().map_err(|_| {
-        format!(
-            "A pasta de trabalho `{}` não existe mais.",
-            display(&ctx.workspace)
-        )
-    })
+    let base = if ctx.workspace.as_os_str().is_empty() {
+        default_workspace()
+    } else {
+        ctx.workspace.clone()
+    };
+    base.canonicalize()
+        .map_err(|_| format!("A pasta de trabalho `{}` não existe mais.", display(&base)))
 }
 
-fn target_path(ctx: &ToolContext, input: &Value) -> Result<PathBuf, String> {
-    let raw = input["path"].as_str().unwrap_or("").trim();
-    let candidate = Path::new(raw);
-    if raw.is_empty() {
-        workspace_root(ctx)
-    } else if candidate.is_absolute() {
-        Ok(candidate.to_path_buf())
-    } else {
-        Ok(workspace_root(ctx)?.join(candidate))
+/// Pastas e arquivos que guardam chaves e senhas. Qualquer ferramenta que
+/// queira lê-los ou alterá-los pede aprovação, mesmo no modo Automático.
+const SENSITIVE: [&str; 20] = [
+    "\\.ssh\\",
+    "\\.gnupg\\",
+    "\\.aws\\",
+    "\\.azure\\",
+    "\\.gcloud\\",
+    "\\.kube\\",
+    "\\.docker\\config.json",
+    "\\.npmrc",
+    "\\.netrc",
+    "\\_netrc",
+    "\\id_rsa",
+    "\\id_ed25519",
+    "\\id_ecdsa",
+    "\\.git-credentials",
+    "\\user data\\",
+    "\\login data",
+    "\\.env",
+    "\\credentials",
+    "\\glm-desktop\\config.json",
+    "\\glm.cmd",
+];
+
+/// Se o caminho é de um arquivo de chaves ou senhas. A barra no fim faz uma
+/// pasta (`.ssh`) valer tanto quanto o que há dentro dela (`.ssh\id_rsa`).
+pub fn path_is_sensitive(path: &Path) -> bool {
+    let mut text = path.to_string_lossy().to_lowercase();
+    text.push('\\');
+    SENSITIVE.iter().any(|part| text.contains(part))
+}
+
+/// Resolve `.` e `..` só no texto, sem consultar o disco: `pasta\..\fora` vira
+/// `fora`, para não parecer que está dentro da pasta de trabalho.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Onde o caminho de verdade fica, sem criar nada: a parte que já existe é
+/// resolvida (atalhos, `\\?\`), e o resto é só completado. Serve tanto para
+/// arquivo que existe como para arquivo que será criado.
+fn resolve_without_touching(path: &Path) -> PathBuf {
+    let normalized = lexical(path);
+    let mut current = normalized.clone();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(real) = current.canonicalize() {
+            let mut full = real;
+            for name in missing.iter().rev() {
+                full.push(name);
+            }
+            return full;
+        }
+        match (
+            current.parent().map(Path::to_path_buf),
+            current.file_name().map(|name| name.to_os_string()),
+        ) {
+            (Some(parent), Some(name)) if parent != current => {
+                missing.push(name);
+                current = parent;
+            }
+            _ => return normalized,
+        }
     }
 }
 
-/// Confere que o caminho fica dentro da pasta de trabalho e devolve o caminho
-/// resolvido. Para arquivo que ainda não existe, cria as pastas intermediárias.
-fn inside_workspace(ctx: &ToolContext, target: &Path) -> Result<PathBuf, String> {
+/// Onde uma chamada de ferramenta mexe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub path: PathBuf,
+    /// Fica fora da pasta de trabalho.
+    pub outside: bool,
+    /// É arquivo de chaves ou senhas.
+    pub sensitive: bool,
+}
+
+/// Resolve o caminho de uma chamada. Caminho relativo sai da pasta de
+/// trabalho; caminho completo vale para qualquer lugar do computador. Não
+/// cria nada nem exige que o arquivo exista.
+fn locate(ctx: &ToolContext, raw: &str) -> Result<Target, String> {
+    let raw = raw.trim();
     let root = workspace_root(ctx)?;
-    let resolved = if target.exists() {
-        target
-            .canonicalize()
-            .map_err(|e| format!("Não consegui acessar `{}`: {e}", display(target)))?
+    let candidate = if raw.is_empty() {
+        root.clone()
+    } else if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
     } else {
-        let parent = match target.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => root.clone(),
-        };
-        std::fs::create_dir_all(&parent)
-            .map_err(|e| format!("Não consegui criar a pasta `{}`: {e}", display(&parent)))?;
-        let file = target
-            .file_name()
-            .ok_or_else(|| format!("Caminho inválido: `{}`", display(target)))?;
-        parent
-            .canonicalize()
-            .map_err(|e| format!("Não consegui acessar `{}`: {e}", display(&parent)))?
-            .join(file)
+        root.join(raw)
     };
-    if resolved.starts_with(&root) {
-        Ok(resolved)
-    } else {
-        Err(format!(
-            "`{}` fica fora da pasta de trabalho (`{}`). Só é permitido trabalhar dentro dela.",
-            display(target),
-            display(&root)
-        ))
+    let path = resolve_without_touching(&candidate);
+    Ok(Target {
+        outside: !path.starts_with(&root),
+        sensitive: path_is_sensitive(&path),
+        path,
+    })
+}
+
+/// O que uma chamada tem de cuidado: mexe fora da pasta de trabalho, ou em
+/// arquivo de chaves e senhas. É o que faz uma chamada pedir aprovação além do
+/// que o modo já pede.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Caution {
+    pub outside: bool,
+    pub sensitive: bool,
+}
+
+/// Para as ferramentas de arquivo, onde a chamada mexe. Para as outras, nada.
+pub fn caution(ctx: &ToolContext, name: &str, input: &Value) -> Caution {
+    if !matches!(name, "list_dir" | "read_file" | "write_file" | "edit_file") {
+        return Caution::default();
+    }
+    match locate(ctx, input["path"].as_str().unwrap_or("")) {
+        Ok(target) => Caution {
+            outside: target.outside,
+            sensitive: target.sensitive,
+        },
+        // Sem saber onde mexe, é melhor pedir.
+        Err(_) => Caution {
+            outside: true,
+            sensitive: false,
+        },
     }
 }
 
@@ -491,7 +584,7 @@ pub fn display(path: &Path) -> String {
 }
 
 fn list_dir(ctx: &ToolContext, input: &Value) -> Result<String, String> {
-    let dir_path = inside_workspace(ctx, &target_path(ctx, input)?)?;
+    let dir_path = locate(ctx, input["path"].as_str().unwrap_or(""))?.path;
     if !dir_path.is_dir() {
         return Err(format!("`{}` não é uma pasta.", display(&dir_path)));
     }
@@ -533,7 +626,7 @@ fn list_dir(ctx: &ToolContext, input: &Value) -> Result<String, String> {
 }
 
 fn read_file(ctx: &ToolContext, input: &Value) -> Result<String, String> {
-    let path = inside_workspace(ctx, &target_path(ctx, input)?)?;
+    let path = locate(ctx, input["path"].as_str().unwrap_or(""))?.path;
     if !path.exists() {
         return Err(format!("`{}` não existe.", display(&path)));
     }
@@ -568,13 +661,17 @@ fn read_file(ctx: &ToolContext, input: &Value) -> Result<String, String> {
 }
 
 fn write_file(ctx: &ToolContext, input: &Value) -> Result<String, String> {
-    let path = inside_workspace(ctx, &target_path(ctx, input)?)?;
+    let path = locate(ctx, input["path"].as_str().unwrap_or(""))?.path;
     if path.is_dir() {
         return Err(format!("`{}` é uma pasta.", display(&path)));
     }
     let content = input["content"]
         .as_str()
         .ok_or_else(|| "A chamada precisa do campo `content`.".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Não consegui criar a pasta `{}`: {e}", display(parent)))?;
+    }
     let existed = path.exists();
     // O Windows PowerShell 5.1 só lê acentos de scripts .ps1 que começam com BOM.
     let is_ps1 = path
@@ -597,7 +694,7 @@ fn write_file(ctx: &ToolContext, input: &Value) -> Result<String, String> {
 }
 
 fn edit_file(ctx: &ToolContext, input: &Value) -> Result<String, String> {
-    let path = inside_workspace(ctx, &target_path(ctx, input)?)?;
+    let path = locate(ctx, input["path"].as_str().unwrap_or(""))?.path;
     if !path.is_file() {
         return Err(format!(
             "`{}` não existe (ou não é um arquivo).",
@@ -857,19 +954,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tools_work_inside_the_workspace_and_refuse_to_leave_it() {
-        let workspace = std::env::temp_dir().join(format!(
-            "glm-desktop-ferramentas-{}",
-            crate::model::new_id()
-        ));
-        std::fs::create_dir_all(&workspace).unwrap();
-        let ctx = ToolContext {
-            workspace: workspace.clone(),
+    fn context(workspace: PathBuf) -> ToolContext {
+        ToolContext {
+            workspace,
             skills: Vec::new(),
             browser: None,
             mode: crate::agent::PermissionMode::Manual,
-        };
+        }
+    }
+
+    #[test]
+    fn tools_work_in_the_workspace_and_reach_other_folders() {
+        let root = std::env::temp_dir().join(format!(
+            "glm-desktop-ferramentas-{}",
+            crate::model::new_id()
+        ));
+        let workspace = root.join("projeto");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(root.join("outra")).unwrap();
+        let ctx = context(workspace.clone());
         let call = |tool: &str, input: Value| execute(&ctx, tool, &input);
 
         let written = call(
@@ -900,16 +1003,99 @@ mod tests {
                 .contains("última linha")
         );
 
-        let outside = call(
+        // Fora da pasta de trabalho: a ferramenta executa (quem decide se pede
+        // é o agente), por caminho relativo ou completo.
+        call(
             "write_file",
-            json!({"path": "../fora-da-pasta.txt", "content": "x"}),
+            json!({"path": "../outra/fora.txt", "content": "de fora"}),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("outra").join("fora.txt")).unwrap(),
+            "de fora"
         );
-        assert!(outside.unwrap_err().contains("fora da pasta de trabalho"));
+        let read = call(
+            "read_file",
+            json!({"path": root.join("outra").join("fora.txt")}),
+        )
+        .unwrap();
+        assert!(read.contains("de fora"), "{read}");
+        let listed = call("list_dir", json!({"path": ".."})).unwrap();
+        assert!(listed.contains("outra"), "{listed}");
 
-        let above = call("read_file", json!({"path": ".."}));
-        assert!(above.unwrap_err().contains("fora da pasta de trabalho"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
-        std::fs::remove_dir_all(&workspace).unwrap();
+    #[test]
+    fn flags_what_needs_care_in_a_call() {
+        let root =
+            std::env::temp_dir().join(format!("glm-desktop-cuidado-{}", crate::model::new_id()));
+        std::fs::create_dir_all(root.join("projeto")).unwrap();
+        let ctx = context(root.join("projeto"));
+        let caution_of = |path: &str| caution(&ctx, "write_file", &json!({"path": path})).clone();
+
+        // Dentro da pasta de trabalho não pede nada.
+        assert_eq!(caution_of("arquivo.txt"), Caution::default());
+        assert_eq!(caution_of("pasta/arquivo.txt"), Caution::default());
+        assert_eq!(caution_of(""), Caution::default());
+        // `..` e caminho completo que saem da pasta.
+        assert!(caution_of("../fora.txt").outside);
+        assert!(caution_of("pasta/../../fora.txt").outside);
+        assert!(caution_of(&root.join("outra").to_string_lossy()).outside);
+        // Volta para dentro com `..`: é daqui mesmo.
+        assert!(!caution_of("pasta/../aqui.txt").outside);
+
+        // Arquivo de chaves ou senhas pede, mesmo dentro da pasta de trabalho.
+        let secret = caution_of(".ssh/id_rsa");
+        assert!(secret.sensitive && !secret.outside, "{secret:?}");
+        let key_file = caution_of(
+            &std::env::temp_dir()
+                .join("AppData")
+                .join("Roaming")
+                .join("glm-desktop")
+                .join("config.json")
+                .to_string_lossy(),
+        );
+        assert!(key_file.sensitive, "{key_file:?}");
+
+        // Leitura de pasta comum fora da pasta de trabalho não pede.
+        assert_eq!(
+            caution(&ctx, "read_file", &json!({"path": "../qualquer.txt"})),
+            Caution {
+                outside: true,
+                sensitive: false
+            }
+        );
+        // As outras ferramentas não têm o que avaliar.
+        assert_eq!(
+            caution(&ctx, "run_command", &json!({"command": "dir"})),
+            Caution::default()
+        );
+        assert_eq!(
+            caution(&ctx, "browser_open", &json!({"url": "x"})),
+            Caution::default()
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolves_dot_dot_without_touching_the_disk() {
+        let base = Path::new(r"C:\base\pasta");
+        let resolved = lexical(&base.join("sub").join("..").join("aqui.txt"));
+        assert_eq!(resolved, PathBuf::from(r"C:\base\pasta\aqui.txt"));
+        let resolved = lexical(&base.join("..").join("..").join("fora.txt"));
+        assert_eq!(resolved, PathBuf::from(r"C:\fora.txt"));
+
+        // O que existe é resolvido de verdade; o resto só é completado.
+        let existing = std::env::temp_dir();
+        let still = resolve_without_touching(&existing.join("pasta-que-nao-existe").join("x.txt"));
+        assert!(still.starts_with(existing.canonicalize().unwrap()));
+        assert!(still.ends_with(Path::new("pasta-que-nao-existe").join("x.txt")));
+        assert!(
+            !existing.join("pasta-que-nao-existe").exists(),
+            "nada foi criado"
+        );
     }
     #[test]
     fn flags_risky_commands_but_not_ordinary_ones() {

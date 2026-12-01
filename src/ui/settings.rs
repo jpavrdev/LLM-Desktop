@@ -247,7 +247,10 @@ impl App {
                 ui.horizontal(|ui| {
                     let label = match &self.draft.workspace {
                         Some(path) => path.to_string_lossy().into_owned(),
-                        None => "nenhuma".to_string(),
+                        None => format!(
+                            "padrão: {}",
+                            crate::tools::display(&crate::tools::default_workspace())
+                        ),
                     };
                     ui.label(theme::label(label, 13.5, theme::TEXT_2));
                     if theme::add_button(
@@ -257,6 +260,7 @@ impl App {
                             .min_size(egui::vec2(0.0, 30.0)),
                         true,
                     )
+                    .on_hover_text("O assistente grava nesta pasta sem pedir")
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                     {
@@ -268,16 +272,22 @@ impl App {
                         }
                     }
                     if self.draft.workspace.is_some()
-                        && theme::text_button(ui, "Remover", 13.0, theme::TEXT_2).clicked()
+                        && theme::text_button(ui, "Remover", 13.0, theme::TEXT_2)
+                            .on_hover_text("Volta para a pasta do usuário")
+                            .clicked()
                     {
                         self.draft.workspace = None;
                     }
                 });
-                ui.label(theme::label(
-                    "É a pasta em que o assistente pode ler, criar e alterar arquivos.",
-                    13.0,
-                    theme::MUTED,
-                ));
+                ui.add(
+                    egui::Label::new(theme::label(
+                        "É a pasta em que o assistente cria e altera arquivos sem pedir. Ele lê \
+                         qualquer pasta do computador; para gravar fora desta, pede confirmação.",
+                        13.0,
+                        theme::MUTED,
+                    ))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {

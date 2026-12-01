@@ -666,8 +666,8 @@ fn ui_placeholder(ui: &mut Ui) {
     ui.add_space(8.0);
     ui.add(
         egui::Label::new(theme::label(
-            "Escreva abaixo para começar. Você pode arrastar arquivos para a janela e, \
-             para tarefas com arquivos, escolher uma pasta de trabalho no painel ao lado.",
+            "Escreva abaixo para começar. Arraste arquivos para a janela, ou peça para o \
+             assistente trabalhar nos arquivos do computador.",
             15.0,
             theme::MUTED,
         ))

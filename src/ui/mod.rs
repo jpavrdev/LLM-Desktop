@@ -529,6 +529,10 @@ impl App {
         self.turn_started = None;
         // O que estava na fila era para a conversa anterior.
         self.queued.clear();
+        // "Sempre nesta conversa" vale só até o fim dela.
+        if let Ok(mut set) = self.always_allow.lock() {
+            set.clear();
+        }
         self.scroll_to_bottom = false;
     }
 
@@ -585,7 +589,14 @@ impl App {
         };
         let (tx, rx): (Sender<Event>, Receiver<Event>) = std::sync::mpsc::channel();
         let skills_index = skills::index_prompt(&self.skills);
-        let workspace = self.cfg.workspace.as_deref();
+        // Sem pasta escolhida, vale a pasta do usuário: o assistente nunca fica
+        // sem onde trabalhar, e continua lendo qualquer outra pasta.
+        let workspace_path = self
+            .cfg
+            .workspace
+            .clone()
+            .unwrap_or_else(tools::default_workspace);
+        let workspace: Option<&std::path::Path> = Some(workspace_path.as_path());
         // O modelo em uso decide com quem o agente fala e por qual formato de
         // API: a Z.ai, um servidor local ou outro serviço de IA com a chave do
         // usuário. Modelos locais recebem o prompt em versão curta, porque têm
@@ -647,7 +658,7 @@ impl App {
             }
         };
         let tool_ctx = ToolContext {
-            workspace: self.cfg.workspace.clone().unwrap_or_default(),
+            workspace: workspace_path.clone(),
             skills: self.skills.clone(),
             browser: Some(self.browser.clone()),
             mode: self.mode,
@@ -1069,14 +1080,22 @@ pub(crate) mod test_ui {
         events: Vec<egui::Event>,
         draw: impl FnOnce(&mut egui::Ui) -> R,
     ) -> R {
+        pass_sized(ctx, egui::vec2(400.0, 300.0), events, draw)
+    }
+
+    /// O mesmo, numa tela do tamanho dado, para partes que precisam de mais
+    /// espaço, como um painel inteiro.
+    pub fn pass_sized<R>(
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+        events: Vec<egui::Event>,
+        draw: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
         let mut result = None;
         let mut draw = Some(draw);
         let mut output = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(400.0, 300.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
                 events,
                 ..Default::default()
             },

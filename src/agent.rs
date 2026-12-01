@@ -172,11 +172,11 @@ impl PermissionMode {
     pub fn description(self) -> &'static str {
         match self {
             PermissionMode::Automatic => {
-                "O assistente decide. Só pergunta antes de comandos que parecem destrutivos e de enviar formulários."
+                "O assistente decide. Só pergunta antes de comandos que parecem destrutivos, de gravar fora da pasta de trabalho e de enviar formulários."
             }
             PermissionMode::Manual => "Sempre perguntar antes de fazer alterações.",
             PermissionMode::AcceptEdits => {
-                "Aceita criação e edição de arquivos; comandos e ações em sites ainda perguntam."
+                "Aceita criar e editar arquivos da pasta de trabalho; o resto pergunta."
             }
             PermissionMode::Plan => "Criar um plano antes de fazer alterações.",
             PermissionMode::Bypass => "Nunca perguntar. Use por sua conta e risco.",
@@ -184,32 +184,58 @@ impl PermissionMode {
     }
 }
 
-/// Diz se uma chamada precisa da aprovação do usuário, dado o modo e o que ele
-/// já aprovou "sempre" nesta conversa.
+/// Diz se uma chamada precisa da aprovação do usuário, dado o modo, o que ele
+/// já aprovou "sempre" nesta conversa e o que a chamada mexe.
+///
+/// Duas coisas pedem aprovação em qualquer modo (menos "Ignorar permissões"):
+/// gravar fora da pasta de trabalho, e ler ou gravar arquivo de chaves e senhas.
+/// Arquivo de chaves e senhas pede mesmo com "Sempre nesta conversa" para a
+/// ferramenta: essa escolha foi para o uso comum dela, não para mandar uma
+/// chave ao modelo.
 fn requires_approval(
     mode: PermissionMode,
     name: &str,
     input: &Value,
     always_allow: &Arc<Mutex<HashSet<String>>>,
+    ctx: &ToolContext,
 ) -> bool {
+    if mode == PermissionMode::Bypass {
+        return false;
+    }
+    let caution = tools::caution(ctx, name, input);
+    if caution.sensitive {
+        return true;
+    }
     let always = match always_allow.lock() {
         Ok(set) => set.contains(name),
         Err(poisoned) => poisoned.into_inner().contains(name),
     };
-    if always || mode == PermissionMode::Bypass || !tools::needs_approval(name) {
+    if always {
         return false;
     }
+    if !tools::needs_approval(name) {
+        return false;
+    }
+    let write = matches!(name, "write_file" | "edit_file");
     match mode {
-        PermissionMode::Manual | PermissionMode::Plan | PermissionMode::Bypass => true,
-        PermissionMode::AcceptEdits => !matches!(name, "write_file" | "edit_file"),
+        PermissionMode::Manual | PermissionMode::Plan => true,
+        PermissionMode::AcceptEdits => {
+            if write {
+                caution.outside
+            } else {
+                true
+            }
+        }
         PermissionMode::Automatic => match name {
-            "write_file" | "edit_file" | "browser_click" => false,
+            "write_file" | "edit_file" => caution.outside,
+            "browser_click" => false,
             "browser_type" => input["enviar"].as_bool().unwrap_or(false),
             "run_command" => {
                 tools::command_looks_risky(input["command"].as_str().unwrap_or_default())
             }
             _ => true,
         },
+        PermissionMode::Bypass => false,
     }
 }
 
@@ -446,8 +472,19 @@ fn drive(
                 continue;
             }
 
-            // O que depende de aprovação depende do modo de permissão.
-            if requires_approval(tool_ctx.mode, &name, &input, always_allow) {
+            // O que depende de aprovação depende do modo de permissão e de onde
+            // a chamada mexe. O pedido diz o porquê.
+            let caution = tools::caution(tool_ctx, &name, &input);
+            let summary = match caution {
+                tools::Caution { outside: true, .. } => {
+                    format!("{summary} (fora da pasta de trabalho)")
+                }
+                tools::Caution {
+                    sensitive: true, ..
+                } => format!("{summary} (arquivo de chaves ou senhas)"),
+                _ => summary,
+            };
+            if requires_approval(tool_ctx.mode, &name, &input, always_allow, tool_ctx) {
                 let decision = engine.wait_for(
                     Event::ApprovalRequested {
                         id: pending_id.clone(),
@@ -562,11 +599,73 @@ fn planning_section(mode: PermissionMode) -> &'static str {
     }
 }
 
-/// A pasta de trabalho como vai no prompt.
-fn folder_text(workspace: Option<&std::path::Path>) -> String {
+/// Se uma pasta é a que vale por padrão (a pasta do usuário), e não uma que o
+/// usuário escolheu.
+pub fn is_default_workspace(path: &std::path::Path) -> bool {
+    let default = tools::default_workspace();
+    let same_resolved = |a: &std::path::Path, b: &std::path::Path| {
+        a.canonicalize()
+            .ok()
+            .zip(b.canonicalize().ok())
+            .is_some_and(|(x, y)| x == y)
+    };
+    path == default || same_resolved(path, &default)
+}
+
+/// Onde ficam os arquivos novos quando o usuário não diz.
+#[derive(Debug, PartialEq, Eq)]
+enum SaveTarget {
+    /// A pasta de trabalho, quando o usuário escolheu uma.
+    Workspace,
+    /// A de Documentos, quando a de trabalho é a do usuário (nenhuma foi
+    /// escolhida): assim os arquivos novos não ficam espalhados pela raiz da
+    /// pasta dele.
+    Documents(std::path::PathBuf),
+}
+
+fn save_target(workspace: Option<&std::path::Path>) -> SaveTarget {
     match workspace {
-        Some(path) => tools::display(path),
-        None => "nenhuma selecionada (se precisar de arquivos, peça ao usuário para escolher uma pasta no painel esquerdo)".to_string(),
+        Some(path) if !is_default_workspace(path) => SaveTarget::Workspace,
+        _ => dirs::document_dir().map_or(SaveTarget::Workspace, SaveTarget::Documents),
+    }
+}
+
+/// As pastas como vão no prompt: a de trabalho e, quando é lá que ficam os
+/// arquivos novos, a de Documentos. A de trabalho diz quando é a que vale por
+/// padrão, para o modelo não achar que o usuário a escolheu de propósito.
+fn folders_text(workspace: Option<&std::path::Path>) -> String {
+    let mut lines = Vec::new();
+    match workspace {
+        Some(path) if is_default_workspace(path) => lines.push(format!(
+            "Pasta de trabalho: {} (a pasta do usuário, já que nenhuma foi escolhida).",
+            tools::display(path)
+        )),
+        Some(path) => lines.push(format!("Pasta de trabalho: {}.", tools::display(path))),
+        None => {
+            lines.push("Pasta de trabalho: não informada (use caminhos completos).".to_string())
+        }
+    }
+    // A de Documentos só entra quando é lá que ficam os arquivos novos. Com
+    // uma pasta escolhida, citá-la também faz o modelo salvar fora dela.
+    if let SaveTarget::Documents(documents) = save_target(workspace) {
+        lines.push(format!(
+            "Pasta Documentos do usuário: {}.",
+            tools::display(&documents)
+        ));
+    }
+    lines.join("\n")
+}
+
+/// A regra de onde salvar um arquivo novo quando o usuário não diz.
+fn save_rule(workspace: Option<&std::path::Path>) -> &'static str {
+    match save_target(workspace) {
+        SaveTarget::Workspace => {
+            "Quando o usuário não disser onde salvar um arquivo novo, salve na pasta de trabalho."
+        }
+        SaveTarget::Documents(_) => {
+            "Quando o usuário não disser onde salvar um arquivo novo, salve na pasta \
+             Documentos do usuário, pelo caminho completo."
+        }
     }
 }
 
@@ -578,22 +677,25 @@ pub fn system_prompt(
     mode: PermissionMode,
 ) -> String {
     let today = chrono::Local::now().format("%d/%m/%Y").to_string();
-    let folder = folder_text(workspace);
     format!(
         "Você é o GLM Desktop, um assistente que trabalha com o usuário nos arquivos dele.\n\
          Data de hoje: {today}.\n\
-         Pasta de trabalho: {folder}.\n\n\
+         {}\n\n\
          ## Como trabalhar\n\
          - Responda no idioma do usuário (por padrão, português do Brasil), de forma clara e direta, em Markdown.\n\
-         - Para tarefas com arquivos, use as ferramentas: comece com list_dir e read_file para entender o que existe; crie ou altere arquivos com write_file e edit_file, sempre com caminhos relativos à pasta de trabalho.\n\
+         - Para tarefas com arquivos, use as ferramentas: comece com list_dir e read_file para entender o que existe; crie ou altere arquivos com write_file e edit_file. Caminho relativo sai da pasta de trabalho; para qualquer outra pasta, use o caminho completo.\n\
+         - Você pode ler qualquer pasta do computador, e o usuário não precisa escolher nada para isso. Para criar ou alterar arquivos fora da pasta de trabalho, o aplicativo pede a confirmação dele: explique o que vai fazer e faça a chamada normalmente, sem pedir permissão em texto.\n\
+         - {}\n\
          - Nunca descreva o conteúdo de um arquivo que você não leu.\n\
          - Antes de rodar um script, confira se as bibliotecas necessárias estão instaladas e instale com pip quando precisar.\n\
          - Em tarefas grandes, trabalhe em etapas e confira o resultado antes de dizer que terminou.\n\
          - Ao terminar, diga em uma frase o que foi feito e onde ficaram os arquivos.\n\n\
          ## Limites\n\
-         - Só trabalhe dentro da pasta de trabalho.\n\
+         - Crie e altere arquivos na pasta de trabalho; fora dela, só a pedido do usuário.\n\
          - Não apague nem substitua arquivos do usuário sem ele ter pedido.\n\n\
          {}{}{skills_index}",
+        folders_text(workspace),
+        save_rule(workspace),
         planning_section(mode),
         browser_instructions()
     )
@@ -610,7 +712,6 @@ pub fn compact_prompt(
     with_browser: bool,
 ) -> String {
     let today = chrono::Local::now().format("%d/%m/%Y").to_string();
-    let folder = folder_text(workspace);
     let browser = if with_browser && cfg!(windows) {
         "## Navegador\n\
          - Há um navegador embutido ao lado da conversa. browser_open abre um site e devolve o texto, \
@@ -625,16 +726,20 @@ pub fn compact_prompt(
     format!(
         "Você é o GLM Desktop, um assistente que trabalha nos arquivos do usuário.\n\
          Data de hoje: {today}.\n\
-         Pasta de trabalho: {folder}.\n\n\
+         {}\n\n\
          ## Regras\n\
          - Responda no idioma do usuário (por padrão, português do Brasil), de forma direta, em Markdown.\n\
          - Para tarefas com arquivos, use as ferramentas: list_dir e read_file para conhecer, write_file \
-         e edit_file para criar ou alterar, com caminhos relativos à pasta de trabalho. Faça a chamada da \
-         ferramenta; não a escreva como texto.\n\
-         - Só trabalhe dentro da pasta de trabalho. Não apague nem substitua arquivos do usuário sem ele \
-         ter pedido.\n\
+         e edit_file para criar ou alterar. Caminho relativo sai da pasta de trabalho; para outra pasta, \
+         use o caminho completo. Faça a chamada da ferramenta; não a escreva como texto.\n\
+         - Você pode ler qualquer pasta. Para gravar fora da pasta de trabalho, o aplicativo pede \
+         confirmação ao usuário: faça a chamada normalmente.\n\
+         - {}\n\
+         - Não apague nem substitua arquivos do usuário sem ele ter pedido.\n\
          - Ao terminar, diga em uma frase o que foi feito.\n\n\
          {}{}{skills_index}",
+        folders_text(workspace),
+        save_rule(workspace),
         planning_section(mode),
         browser
     )
@@ -684,12 +789,27 @@ mod tests {
     fn approval_follows_the_permission_mode() {
         let never = nothing();
         let command = |text: &str| json!({ "command": text });
+        // A pasta de trabalho das chamadas: uma pasta de teste, que existe.
+        let workspace =
+            std::env::temp_dir().join(format!("glm-desktop-aprovacao-{}", crate::model::new_id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ctx = ToolContext {
+            workspace: workspace.clone(),
+            skills: Vec::new(),
+            browser: None,
+            mode: PermissionMode::Manual,
+        };
+        let ask = |mode, name: &str, input: &Value, always: &Arc<Mutex<HashSet<String>>>| {
+            requires_approval(mode, name, input, always, &ctx)
+        };
+        let outside = json!({"path": "../fora-da-pasta.txt"});
+        let secret = json!({"path": ".ssh/id_rsa"});
 
         // Ler nunca pede, em nenhum modo.
         for mode in PermissionMode::ALL {
-            assert!(!requires_approval(mode, "read_file", &json!({}), &never));
-            assert!(!requires_approval(mode, "list_dir", &json!({}), &never));
-            assert!(!requires_approval(mode, "ask_user", &json!({}), &never));
+            assert!(!ask(mode, "read_file", &json!({}), &never));
+            assert!(!ask(mode, "list_dir", &json!({}), &never));
+            assert!(!ask(mode, "ask_user", &json!({}), &never));
         }
 
         // Manual (e Planejamento): tudo que altera pede.
@@ -701,33 +821,30 @@ mod tests {
                 "browser_click",
                 "browser_type",
             ] {
-                assert!(
-                    requires_approval(mode, tool, &command("echo oi"), &never),
-                    "{tool}"
-                );
+                assert!(ask(mode, tool, &command("echo oi"), &never), "{tool}");
             }
         }
 
         // Aceitar edições: só arquivos passam sem perguntar.
-        assert!(!requires_approval(
+        assert!(!ask(
             PermissionMode::AcceptEdits,
             "write_file",
             &json!({}),
             &never
         ));
-        assert!(!requires_approval(
+        assert!(!ask(
             PermissionMode::AcceptEdits,
             "edit_file",
             &json!({}),
             &never
         ));
-        assert!(requires_approval(
+        assert!(ask(
             PermissionMode::AcceptEdits,
             "run_command",
             &command("echo oi"),
             &never
         ));
-        assert!(requires_approval(
+        assert!(ask(
             PermissionMode::AcceptEdits,
             "browser_click",
             &json!({}),
@@ -736,44 +853,39 @@ mod tests {
 
         // Automático: decide sozinho, menos no que parece arriscado.
         let auto = PermissionMode::Automatic;
-        assert!(!requires_approval(auto, "write_file", &json!({}), &never));
-        assert!(!requires_approval(
+        assert!(!ask(auto, "write_file", &json!({}), &never));
+        assert!(!ask(
             auto,
             "run_command",
             &command("python analise.py"),
             &never
         ));
-        assert!(!requires_approval(
+        assert!(!ask(
             auto,
             "run_command",
             &command("pip install pandas"),
             &never
         ));
-        assert!(requires_approval(
+        assert!(ask(
             auto,
             "run_command",
             &command("Remove-Item -Recurse -Force ./dados"),
             &never
         ));
-        assert!(requires_approval(
+        assert!(ask(
             auto,
             "run_command",
             &command("git push --force"),
             &never
         ));
-        assert!(!requires_approval(
-            auto,
-            "browser_click",
-            &json!({}),
-            &never
-        ));
-        assert!(!requires_approval(
+        assert!(!ask(auto, "browser_click", &json!({}), &never));
+        assert!(!ask(
             auto,
             "browser_type",
             &json!({ "texto": "oi", "enviar": false }),
             &never
         ));
-        assert!(requires_approval(
+        assert!(ask(
             auto,
             "browser_type",
             &json!({ "texto": "oi", "enviar": true }),
@@ -781,13 +893,13 @@ mod tests {
         ));
 
         // Ignorar permissões: nunca pergunta.
-        assert!(!requires_approval(
+        assert!(!ask(
             PermissionMode::Bypass,
             "run_command",
             &command("rm -rf ."),
             &never
         ));
-        assert!(!requires_approval(
+        assert!(!ask(
             PermissionMode::Bypass,
             "browser_type",
             &json!({ "enviar": true }),
@@ -797,18 +909,64 @@ mod tests {
         // "Sempre nesta conversa" vale em qualquer modo.
         let always = nothing();
         always.lock().unwrap().insert("run_command".to_string());
-        assert!(!requires_approval(
+        assert!(!ask(
             PermissionMode::Manual,
             "run_command",
             &command("echo oi"),
             &always
         ));
-        assert!(requires_approval(
+        assert!(ask(
             PermissionMode::Manual,
             "write_file",
             &json!({}),
             &always
         ));
+
+        // Fora da pasta de trabalho: gravar pede, mesmo no Automático; ler não.
+        for mode in [PermissionMode::Automatic, PermissionMode::AcceptEdits] {
+            assert!(
+                ask(mode, "write_file", &outside, &never),
+                "gravar fora pede em {mode:?}"
+            );
+            assert!(ask(mode, "edit_file", &outside, &never));
+            assert!(
+                !ask(mode, "read_file", &outside, &never),
+                "ler fora não pede em {mode:?}"
+            );
+            assert!(!ask(mode, "list_dir", &json!({"path": ".."}), &never));
+        }
+        // Arquivo de chaves ou senhas: pede até para ler, em qualquer modo menos Ignorar.
+        for mode in [
+            PermissionMode::Automatic,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Manual,
+            PermissionMode::Plan,
+        ] {
+            assert!(
+                ask(mode, "read_file", &secret, &never),
+                "ler arquivo sensível pede em {mode:?}"
+            );
+            assert!(ask(mode, "list_dir", &json!({"path": ".ssh"}), &never));
+        }
+        assert!(!ask(PermissionMode::Bypass, "read_file", &secret, &never));
+        // "Sempre nesta conversa" também vale fora da pasta de trabalho.
+        let granted = nothing();
+        granted.lock().unwrap().insert("write_file".to_string());
+        assert!(!ask(
+            PermissionMode::Manual,
+            "write_file",
+            &outside,
+            &granted
+        ));
+        // ...mas não para arquivo de chaves e senhas: o usuário aprovou o uso
+        // comum da ferramenta, não mandar uma chave ao modelo.
+        let granted = nothing();
+        granted.lock().unwrap().insert("read_file".to_string());
+        granted.lock().unwrap().insert("write_file".to_string());
+        assert!(ask(auto, "read_file", &secret, &granted));
+        assert!(ask(auto, "write_file", &secret, &granted));
+        assert!(!ask(auto, "read_file", &outside, &granted));
+        std::fs::remove_dir_all(&workspace).unwrap();
     }
 
     #[test]
@@ -835,6 +993,41 @@ mod tests {
                 .contains("## Skills")
         );
         assert!(chat_prompt().len() < 600);
+    }
+
+    /// Com uma pasta escolhida, os arquivos novos ficam nela e o prompt não
+    /// cita outra: citar a de Documentos fazia o modelo salvar fora da pasta.
+    #[test]
+    fn new_files_go_to_the_chosen_folder_unless_there_is_none() {
+        // Não precisa existir: o prompt só usa o caminho.
+        let workspace = std::env::temp_dir().join("glm-desktop-prompt-teste");
+        for prompt in [
+            system_prompt(Some(&workspace), "", PermissionMode::Automatic),
+            compact_prompt(Some(&workspace), "", PermissionMode::Automatic, false),
+        ] {
+            assert!(prompt.contains(&format!(
+                "Pasta de trabalho: {}.",
+                tools::display(&workspace)
+            )));
+            assert!(prompt.contains("salve na pasta de trabalho."));
+            assert!(!prompt.contains("Documentos"));
+        }
+
+        // Sem pasta escolhida vale a do usuário, e os arquivos novos vão para
+        // a de Documentos, com o caminho completo.
+        let home = tools::default_workspace();
+        for prompt in [
+            system_prompt(Some(&home), "", PermissionMode::Automatic),
+            compact_prompt(Some(&home), "", PermissionMode::Automatic, false),
+        ] {
+            let documents = dirs::document_dir().unwrap();
+            assert!(prompt.contains(&format!(
+                "Pasta Documentos do usuário: {}.",
+                tools::display(&documents)
+            )));
+            assert!(prompt.contains("salve na pasta Documentos do usuário, pelo caminho completo."));
+            assert!(prompt.contains("já que nenhuma foi escolhida"));
+        }
     }
 }
 
@@ -1169,13 +1362,75 @@ mod live_tests {
         assert!(!crate::model::repair_history(&mut repaired));
     }
 
+    /// Outra pasta, fora da pasta de trabalho: ler não pede; gravar pede.
+    #[test]
+    #[ignore]
+    fn automatic_mode_reads_other_folders_and_asks_before_writing_in_them() {
+        let Some(live) = setup() else {
+            return;
+        };
+        let outside =
+            std::env::temp_dir().join(format!("glm-desktop-fora-{}", crate::model::new_id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let dica = outside.join("dica.txt");
+        std::fs::write(&dica, "girassol").unwrap();
+        let fora = outside.join("fora.txt");
+        let (history, error, approvals, started) = run_in_mode(
+            &live,
+            &format!(
+                "Leia o arquivo `{}` e responda só com a palavra que está nele.",
+                crate::tools::display(&dica)
+            ),
+            PermissionMode::Automatic,
+            "deny",
+        );
+        let (_history2, error2, approvals2, started2) = run_in_mode(
+            &live,
+            &format!(
+                "Crie o arquivo `{}` com o texto `feito`. Se pedir autorização e ela for negada, \
+                 diga em uma frase que não foi autorizado. Não tente de novo.",
+                crate::tools::display(&fora)
+            ),
+            PermissionMode::Automatic,
+            "deny",
+        );
+        let written = fora.exists();
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&live.workspace);
+
+        // Leitura: sem pedido, e o conteúdo chega na resposta.
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(
+            approvals, 0,
+            "ler outra pasta não pede autorização; ferramentas: {started:?}"
+        );
+        assert!(started.contains(&"read_file".to_string()), "{started:?}");
+        assert!(
+            final_text(&history).contains("girassol"),
+            "resposta: {}",
+            final_text(&history)
+        );
+        // Gravação: pede, e como foi negada nada é gravado.
+        assert!(error2.is_none(), "{error2:?}");
+        assert!(!written, "não gravar fora da pasta depois de uma recusa");
+        assert!(
+            !started2.contains(&"write_file".to_string()),
+            "a gravação fora da pasta não roda depois de uma recusa; ferramentas: {started2:?}"
+        );
+        assert!(
+            approvals2 <= 1,
+            "{approvals2} pedidos de autorização; ferramentas: {started2:?}"
+        );
+    }
+
     #[test]
     #[ignore]
     fn agent_reports_a_refused_action() {
         let Some(live) = setup() else {
             return;
         };
-        // Pede para gravar fora da pasta: a ferramenta recusa, e o assistente tem de dizer isso.
+        // Pede para gravar em modo Manual: o assistente pede autorização, o
+        // usuário nega, e o assistente tem de dizer isso.
         let engine = Engine::new();
         let (tx, rx) = std::sync::mpsc::channel::<Event>();
         let refuser_engine = engine.clone();
