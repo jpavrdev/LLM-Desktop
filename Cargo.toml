@@ -18,6 +18,9 @@ dirs = "7"
 chrono = "0.4"
 zip = "9"
 pdf-extract = "0.12"
+# Imagens coladas ou anexadas, que o modelo vê.
+png = "0.18"
+base64 = "0.22"
 
 # Navegador embutido (WebView2 do Windows).
 [target.'cfg(windows)'.dependencies]

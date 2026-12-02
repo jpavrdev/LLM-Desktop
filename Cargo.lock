@@ -1686,12 +1686,14 @@ dependencies = [
 name = "glm-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "dirs",
  "eframe",
  "egui",
  "egui_extras",
  "pdf-extract",
+ "png",
  "pulldown-cmark",
  "raw-window-handle",
  "rfd",

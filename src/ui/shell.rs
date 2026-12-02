@@ -347,6 +347,14 @@ impl App {
                 // A caixa cresce com a mensagem, até 8 linhas.
                 let rows = self.input.lines().count().clamp(1, 8) as f32;
 
+                // Miniatura dos anexos que são imagem, carregada uma só vez.
+                let thumbs: Vec<Option<egui::TextureHandle>> = (0..self.attachments.len())
+                    .map(|index| {
+                        let path = self.attachments[index].clone();
+                        self.thumbnail(ctx, &path)
+                    })
+                    .collect();
+
                 egui::Frame::new()
                     .fill(theme::BG)
                     .stroke(Stroke::new(1.0, theme::BORDER))
@@ -365,24 +373,30 @@ impl App {
                                         .file_name()
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_default();
-                                    let chip = egui::Button::new(theme::label(
-                                        format!("{name}  ×"),
-                                        13.0,
-                                        theme::TEXT_2,
-                                    ))
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(egui::CornerRadius::same(8))
-                                    .min_size(vec2(0.0, 26.0));
-                                    if theme::add_button(
-                                        ui,
-                                        theme::ButtonStyle::Secondary,
-                                        chip,
-                                        true,
-                                    )
-                                    .on_hover_text("Clique para remover")
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                    {
+                                    let clicked = match &thumbs[index] {
+                                        // Imagem: a miniatura com o nome por baixo.
+                                        Some(thumb) => image_chip(ui, thumb, &name),
+                                        None => {
+                                            let chip = egui::Button::new(theme::label(
+                                                format!("{name}  ×"),
+                                                13.0,
+                                                theme::TEXT_2,
+                                            ))
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .min_size(vec2(0.0, 26.0));
+                                            theme::add_button(
+                                                ui,
+                                                theme::ButtonStyle::Secondary,
+                                                chip,
+                                                true,
+                                            )
+                                            .on_hover_text("Clique para remover")
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        }
+                                    };
+                                    if clicked {
                                         remove_attachment = Some(index);
                                     }
                                 }
@@ -496,7 +510,12 @@ impl App {
             });
 
         if let Some(index) = remove_attachment {
-            self.attachments.remove(index);
+            let path = self.attachments.remove(index);
+            self.thumbs.remove(&path);
+            // Print colado que não foi enviado: o arquivo temporário sai.
+            if crate::images::is_pasted(&path) {
+                let _ = std::fs::remove_file(&path);
+            }
         }
         if attach_clicked {
             let picked = rfd::FileDialog::new()
@@ -505,12 +524,12 @@ impl App {
                     "Documentos e texto",
                     &["pdf", "docx", "pptx", "xlsx", "txt", "md", "csv", "json"],
                 )
+                .add_filter("Imagens", &["png", "jpg", "jpeg", "gif", "webp"])
+                .add_filter("Todos os arquivos", &["*"])
                 .pick_files();
             if let Some(paths) = picked {
                 for path in paths {
-                    if !self.attachments.contains(&path) {
-                        self.attachments.push(path);
-                    }
+                    self.attach_file(path);
                 }
             }
         }
@@ -692,6 +711,56 @@ impl App {
             self.new_conversation();
         }
     }
+}
+
+/// Um anexo que é imagem: a miniatura com o nome por baixo, num bloco que
+/// reage ao mouse e some da mensagem quando se clica. Tudo é pintado, sem
+/// widget por cima, para o bloco inteiro responder ao ponteiro.
+fn image_chip(ui: &mut Ui, thumb: &egui::TextureHandle, name: &str) -> bool {
+    const WIDTH: f32 = 180.0;
+    const HEIGHT: f32 = 96.0;
+    const ROOM: f32 = HEIGHT - 30.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(WIDTH, HEIGHT), Sense::click());
+    let fill = if response.is_pointer_button_down_on() {
+        theme::BORDER_DARK
+    } else if response.hovered() {
+        theme::HOVER
+    } else {
+        theme::SECONDARY
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(8), fill);
+    // A miniatura no tamanho que cabe, sem perder a proporção.
+    let size = thumb.size();
+    let scale = ((WIDTH - 12.0) / size[0] as f32).min(ROOM / size[1] as f32);
+    let shown = Rect::from_center_size(
+        pos2(rect.center().x, rect.top() + 6.0 + ROOM * 0.5),
+        vec2(size[0] as f32 * scale, size[1] as f32 * scale),
+    );
+    ui.painter().image(
+        thumb.id(),
+        shown,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    // O nome em baixo, cortado pelas bordas do bloco.
+    let text = format!("{name}  ×");
+    let color = if response.hovered() {
+        theme::TEXT
+    } else {
+        theme::TEXT_2
+    };
+    ui.painter().with_clip_rect(rect.shrink(4.0)).text(
+        pos2(rect.left() + 8.0, rect.bottom() - 13.0),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(12.5),
+        color,
+    );
+    response
+        .on_hover_text("Clique para remover")
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// Conversa aberta e ainda vazia.

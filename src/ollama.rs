@@ -173,6 +173,7 @@ pub fn to_ollama_messages(system: &str, turns: &[Turn]) -> Vec<Value> {
             Role::User => {
                 // Cada resultado de ferramenta vira uma mensagem própria.
                 let mut text = String::new();
+                let mut images = Vec::new();
                 for block in &turn.content {
                     match block {
                         Block::ToolResult {
@@ -187,11 +188,17 @@ pub fn to_ollama_messages(system: &str, turns: &[Turn]) -> Vec<Value> {
                             "tool_name": names.get(tool_use_id).cloned().unwrap_or_else(|| "ferramenta".to_string()),
                         })),
                         Block::Text { text: part } => text.push_str(part),
+                        // Nesse formato, as imagens da mensagem vão numa lista à parte.
+                        Block::Image { data, .. } => images.push(Value::String(data.clone())),
                         _ => {}
                     }
                 }
-                if !text.trim().is_empty() {
-                    out.push(json!({ "role": "user", "content": text }));
+                if !text.trim().is_empty() || !images.is_empty() {
+                    let mut message = json!({ "role": "user", "content": text });
+                    if !images.is_empty() {
+                        message["images"] = Value::Array(images);
+                    }
+                    out.push(message);
                 }
             }
         }
@@ -369,6 +376,18 @@ mod tests {
         );
         assert_eq!(messages.len(), 5);
         assert_eq!(messages[4], json!({"role":"assistant","content":"pronto"}));
+    }
+
+    #[test]
+    fn an_image_goes_in_the_images_of_the_message() {
+        let turns = vec![turn(json!({"role":"user","content":[
+            {"type":"text","text":"o que há aqui?"},
+            {"type":"image","name":"Print.png","media_type":"image/png","data":"QUJD"}
+        ]}))];
+        assert_eq!(
+            to_ollama_messages("s", &turns)[1],
+            json!({"role":"user","content":"o que há aqui?","images":["QUJD"]})
+        );
     }
 
     #[test]

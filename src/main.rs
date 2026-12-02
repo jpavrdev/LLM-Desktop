@@ -12,6 +12,7 @@
 //! - `changes`: cópia dos arquivos alterados, para ver a diferença e desfazer
 //! - `helper`: auxiliares a quem o assistente passa tarefas de leitura
 //! - `fetch`: leitura de páginas da web sem o navegador embutido
+//! - `images`: imagens coladas ou anexadas, que o modelo vê
 //! - `skills`: instruções especializadas no formato do Claude (SKILL.md)
 //! - `ui`: a janela
 
@@ -27,6 +28,7 @@ mod context;
 mod extract;
 mod fetch;
 mod helper;
+mod images;
 mod model;
 mod ollama;
 mod openai;

@@ -1074,6 +1074,55 @@ mod live_tests {
         );
     }
 
+    /// O modelo de verdade vê uma imagem colada: um desenho com quatro
+    /// quadrantes de cor, e ele diz quais são dois deles.
+    #[test]
+    #[ignore]
+    fn a_pasted_image_reaches_the_real_model() {
+        use base64::Engine;
+        let Some(client) = live_client(1500) else {
+            return;
+        };
+        let size = [400, 400];
+        let mut pixels = Vec::with_capacity(size[0] * size[1]);
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                pixels.push(match (x >= 200, y >= 200) {
+                    (false, false) => egui::Color32::from_rgb(220, 20, 20),
+                    (true, false) => egui::Color32::from_rgb(20, 180, 20),
+                    (false, true) => egui::Color32::from_rgb(20, 20, 220),
+                    (true, true) => egui::Color32::from_rgb(235, 220, 20),
+                });
+            }
+        }
+        let pasted =
+            crate::images::from_clipboard(&egui::ColorImage::new(size, pixels)).expect("print");
+        let mut turn = user(
+            "Name the color of the top left quarter of this image and the color of the bottom \
+             right quarter. Answer with two English words separated by a comma.",
+        );
+        turn.content.push(Block::Image {
+            name: pasted.name,
+            media_type: "image/png".to_string(),
+            data: base64::engine::general_purpose::STANDARD.encode(&pasted.png),
+        });
+        let outcome = client
+            .stream("You are a test assistant.", &[turn], &[], &mut |_| true)
+            .expect("a chamada deveria funcionar");
+        let answer: String = outcome
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        eprintln!("resposta: {answer:?} | uso: {:?}", outcome.usage);
+        let said = answer.to_lowercase();
+        assert!(said.contains("red"), "{answer}");
+        assert!(said.contains("yellow"), "{answer}");
+    }
+
     #[test]
     #[ignore]
     fn streams_a_tool_call() {

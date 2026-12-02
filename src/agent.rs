@@ -497,7 +497,7 @@ fn drive(
         let empty = outcome.blocks.iter().all(|block| match block {
             Block::Text { text } => text.trim().is_empty(),
             Block::Thinking { thinking, .. } => thinking.trim().is_empty(),
-            Block::ToolUse { .. } => false,
+            Block::ToolUse { .. } | Block::Image { .. } => false,
             Block::ToolResult { .. } => true,
         });
         if empty && !cancelled {
@@ -3336,6 +3336,7 @@ mod live_tests {
                         Block::Thinking { thinking, .. } =>
                             format!("Raciocínio({} caracteres)", thinking.chars().count()),
                         Block::ToolUse { name, .. } => format!("Chamada({name})"),
+                        Block::Image { name, .. } => format!("Imagem({name})"),
                         Block::ToolResult {
                             content, is_error, ..
                         } => format!(
@@ -4064,6 +4065,7 @@ mod live_tests {
                             "Resultado(erro={is_error}, {}…)",
                             content.chars().take(70).collect::<String>()
                         ),
+                        Block::Image { name, .. } => format!("Imagem({name})"),
                     })
                     .collect::<Vec<_>>()
             );

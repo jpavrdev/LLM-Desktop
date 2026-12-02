@@ -67,6 +67,8 @@ pub struct App {
     /// para testar a interface sem precisar de cliques.
     pub auto_submit: Option<String>,
     pub attachments: Vec<PathBuf>,
+    /// Miniatura de cada anexo que é imagem, carregada uma vez.
+    pub thumbs: HashMap<PathBuf, egui::TextureHandle>,
     pub busy: bool,
     pub engine: agent::Engine,
     pub rx: Option<Receiver<Event>>,
@@ -289,6 +291,7 @@ impl App {
                 .ok()
                 .filter(|t| !t.trim().is_empty()),
             attachments: Vec::new(),
+            thumbs: HashMap::new(),
             busy: false,
             engine: agent::Engine::new(),
             rx: None,
@@ -567,6 +570,26 @@ impl App {
                         text.push_str("Primeiro vou conferir o que já existe na pasta. ");
                     }
                 }
+            }
+            // Imagem colada na caixa de mensagem, sem precisar da área de
+            // transferência: um desenho que lembra uma captura da tela.
+            Ok("colada") => {
+                let mut pixels = Vec::with_capacity(640 * 360);
+                for y in 0..360 {
+                    for x in 0..640 {
+                        let color = match (x, y) {
+                            (0..=119, _) => egui::Color32::from_rgb(242, 237, 229),
+                            (300..=560, 40..=90) => egui::Color32::from_rgb(238, 232, 222),
+                            (150..=520, 130..=134 | 170..=174 | 210..=214 | 250..=254) => {
+                                egui::Color32::from_rgb(120, 116, 110)
+                            }
+                            (150..=600, 290..=330) => egui::Color32::from_rgb(255, 255, 255),
+                            _ => egui::Color32::from_rgb(250, 249, 245),
+                        };
+                        pixels.push(color);
+                    }
+                }
+                assert!(app.attach_pasted(&egui::ColorImage::new([640, 360], pixels)));
             }
             // Delegação a auxiliares, sem gastar tokens: duas terminadas, na
             // conversa, e duas em andamento, para conferir o visual.
@@ -1315,11 +1338,25 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            let body = crate::extract::extract(&path)
-                .unwrap_or_else(|e| format!("Não foi possível ler o arquivo: {e}"));
-            content.push(Block::Text {
-                text: format!("<arquivo_anexado nome=\"{name}\">\n{body}\n</arquivo_anexado>"),
-            });
+            self.thumbs.remove(&path);
+            // Imagem vai inteira, para o modelo ver. Os outros arquivos vão
+            // pelo texto que se extrai deles.
+            let block = if crate::images::media_type(&path).is_some() {
+                crate::images::block_for(&path).unwrap_or_else(|message| Block::Text {
+                    text: format!("(O arquivo anexado {name} não pôde ser enviado: {message}.)"),
+                })
+            } else {
+                let body = crate::extract::extract(&path)
+                    .unwrap_or_else(|e| format!("Não foi possível ler o arquivo: {e}"));
+                Block::Text {
+                    text: format!("<arquivo_anexado nome=\"{name}\">\n{body}\n</arquivo_anexado>"),
+                }
+            };
+            content.push(block);
+            // O print colado já está na conversa: o arquivo temporário sai.
+            if crate::images::is_pasted(&path) {
+                let _ = std::fs::remove_file(&path);
+            }
             names.push(name);
         }
 
@@ -1665,10 +1702,70 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
             return;
         }
         for path in dropped {
-            if !self.attachments.contains(&path) {
-                self.attachments.push(path);
+            self.attach_file(path);
+        }
+    }
+
+    /// Um arquivo arrastado ou escolhido vira anexo, se ainda não é.
+    pub fn attach_file(&mut self, path: PathBuf) {
+        if !self.attachments.contains(&path) {
+            self.attachments.push(path);
+        }
+    }
+
+    /// Imagem colada com Ctrl+V vira um anexo da mensagem.
+    fn collect_pasted(&mut self, ctx: &egui::Context) {
+        let pasted: Vec<Arc<egui::ColorImage>> = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::PasteImage(image) => Some(image.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        for image in &pasted {
+            self.attach_pasted(image);
+        }
+    }
+
+    /// Uma imagem da área de transferência vira um anexo da mensagem. Devolve
+    /// se deu certo.
+    pub fn attach_pasted(&mut self, image: &egui::ColorImage) -> bool {
+        match crate::images::save_pasted(image) {
+            Ok(path) => {
+                self.attach_file(path);
+                self.want_focus = true;
+                true
+            }
+            Err(message) => {
+                self.banner = Some((
+                    format!("Não consegui guardar a imagem colada: {message}"),
+                    true,
+                ));
+                false
             }
         }
+    }
+
+    /// A miniatura de um anexo que é imagem PNG, carregada uma só vez.
+    pub fn thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        path: &std::path::Path,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(handle) = self.thumbs.get(path) {
+            return Some(handle.clone());
+        }
+        let image = crate::images::thumbnail(path)?;
+        let handle = ctx.load_texture(
+            format!("anexo-{}", path.display()),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        self.thumbs.insert(path.to_path_buf(), handle.clone());
+        Some(handle)
     }
 }
 
@@ -1696,6 +1793,7 @@ impl eframe::App for App {
             self.send_next_queued(ctx);
         }
         self.collect_dropped(ctx);
+        self.collect_pasted(ctx);
         self.tick_usage(ctx);
         self.tick_local(ctx);
         self.tick_other(ctx);

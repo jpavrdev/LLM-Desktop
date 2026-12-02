@@ -47,6 +47,13 @@ pub enum Block {
         #[serde(default)]
         is_error: bool,
     },
+    /// Uma imagem que o usuário colou ou anexou, para o modelo ver: o arquivo
+    /// inteiro em base64.
+    Image {
+        name: String,
+        media_type: String,
+        data: String,
+    },
 }
 
 /// Como um aviso do programa começa e termina dentro da mensagem do usuário.
@@ -213,10 +220,27 @@ impl Turn {
 
     /// Formato enviado à API: só papel e conteúdo.
     pub fn to_api(&self) -> Value {
+        let content: Vec<Value> = self.content.iter().map(Block::to_api).collect();
         serde_json::json!({
             "role": self.role.as_str(),
-            "content": self.content,
+            "content": content,
         })
+    }
+}
+
+impl Block {
+    /// O bloco como a API Messages o recebe.
+    pub fn to_api(&self) -> Value {
+        match self {
+            // A imagem vai em base64, dentro de `source`.
+            Block::Image {
+                media_type, data, ..
+            } => serde_json::json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type, "data": data},
+            }),
+            other => serde_json::to_value(other).unwrap_or(Value::Null),
+        }
     }
 }
 
@@ -331,4 +355,62 @@ pub fn new_id() -> String {
         .unwrap_or(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{ms:x}{n:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_image_goes_to_the_api_in_base64() {
+        let turn = Turn {
+            role: Role::User,
+            content: vec![
+                Block::Text {
+                    text: "o que há aqui?".to_string(),
+                },
+                Block::Image {
+                    name: "Print.png".to_string(),
+                    media_type: "image/png".to_string(),
+                    data: "QUJD".to_string(),
+                },
+                Block::ToolResult {
+                    tool_use_id: "c".to_string(),
+                    content: "ok".to_string(),
+                    is_error: false,
+                },
+            ],
+            attachments: vec!["Print.png".to_string()],
+            usage: None,
+            thinking_ms: None,
+            helper_traces: Vec::new(),
+            file_changes: Vec::new(),
+        };
+        // Para a API, a imagem vai dentro de `source`; os outros blocos como estão.
+        assert_eq!(
+            turn.to_api(),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "o que há aqui?"},
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": "QUJD"
+                    }},
+                    {"type": "tool_result", "tool_use_id": "c", "content": "ok", "is_error": false},
+                ],
+            })
+        );
+        // Na conversa guardada fica o nome também, e ela volta como veio.
+        let saved = serde_json::to_value(&turn).unwrap();
+        assert_eq!(saved["content"][1]["name"], "Print.png");
+        let back: Turn = serde_json::from_value(saved).unwrap();
+        assert!(matches!(
+            &back.content[1],
+            Block::Image { name, data, .. } if name == "Print.png" && data == "QUJD"
+        ));
+        assert_eq!(back.attachments, ["Print.png"]);
+        // O texto da mensagem não inclui a imagem.
+        assert_eq!(turn.text(), "o que há aqui?");
+    }
 }

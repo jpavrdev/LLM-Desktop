@@ -514,6 +514,7 @@ pub fn to_openai_messages(system: &str, turns: &[Turn]) -> Vec<Value> {
             Role::User => {
                 // Cada resultado de ferramenta vira uma mensagem própria.
                 let mut text = String::new();
+                let mut images = Vec::new();
                 for block in &turn.content {
                     match block {
                         Block::ToolResult {
@@ -528,11 +529,26 @@ pub fn to_openai_messages(system: &str, turns: &[Turn]) -> Vec<Value> {
                             "content": if *is_error { format!("Erro: {content}") } else { content.clone() },
                         })),
                         Block::Text { text: part } => text.push_str(part),
+                        // A imagem vai como um endereço de dados.
+                        Block::Image { media_type, data, .. } => images.push(json!({
+                            "type": "image_url",
+                            "image_url": {"url": format!("data:{media_type};base64,{data}")},
+                        })),
                         _ => {}
                     }
                 }
-                if !text.trim().is_empty() {
-                    out.push(json!({ "role": "user", "content": text }));
+                if images.is_empty() {
+                    if !text.trim().is_empty() {
+                        out.push(json!({ "role": "user", "content": text }));
+                    }
+                } else {
+                    // Com imagem, o conteúdo é uma lista de partes.
+                    let mut parts = Vec::new();
+                    if !text.trim().is_empty() {
+                        parts.push(json!({ "type": "text", "text": text }));
+                    }
+                    parts.extend(images);
+                    out.push(json!({ "role": "user", "content": parts }));
                 }
             }
             Role::Assistant => {
@@ -1226,6 +1242,35 @@ mod tests {
         // O turno só de raciocínio não tem o que reenviar.
         assert_eq!(messages.len(), 5);
         assert_eq!(messages[4], json!({"role":"assistant","content":"pronto"}));
+    }
+
+    #[test]
+    fn an_image_goes_as_a_data_address() {
+        let turns = vec![
+            turn(json!({"role":"user","content":[
+                {"type":"text","text":"o que há aqui?"},
+                {"type":"image","name":"Print.png","media_type":"image/png","data":"QUJD"}
+            ]})),
+            turn(json!({"role":"user","content":[
+                {"type":"image","name":"b.jpg","media_type":"image/jpeg","data":"REVG"}
+            ]})),
+        ];
+        let messages = to_openai_messages("s", &turns);
+        assert_eq!(
+            messages[1],
+            json!({"role":"user","content":[
+                {"type":"text","text":"o que há aqui?"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}
+            ]})
+        );
+        // Só a imagem, sem texto: vai mesmo assim.
+        assert_eq!(
+            messages[2],
+            json!({"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,REVG"}}
+            ]})
+        );
+        assert_eq!(messages.len(), 3);
     }
 
     #[test]

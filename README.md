@@ -12,6 +12,8 @@ interface e o conjunto de recursos foram inspirados no Claude Desktop.
 - usa a IA de outro serviço só com a chave dele: OpenAI, Claude, Gemini, DeepSeek, Groq,
   Mistral, OpenRouter, xAI ou qualquer outro compatível
 - anexa arquivos à conversa: texto, PDF, Word (.docx), PowerPoint (.pptx) e Excel (.xlsx)
+- cola um print com Ctrl+V, e o assistente vê a imagem; arquivo PNG, JPG, GIF e WebP também
+  pode ser anexado
 - lê arquivos de qualquer pasta do computador e cria e edita arquivos na pasta de trabalho
 - roda comandos PowerShell na pasta de trabalho, por exemplo para executar scripts Python
 - segue skills no formato do Claude (uma pasta com um `SKILL.md`)
@@ -93,6 +95,7 @@ têm limite de pasta: quem os controla é o modo de permissão.
 | Shift+Enter | quebra linha |
 | Ctrl+Enter | aprova a ação que estiver pendente, com o campo vazio |
 | Ctrl+Enter | coloca a mensagem na fila, com o assistente trabalhando |
+| Ctrl+V | cola o texto da área de transferência, ou uma imagem, como um print |
 | 1 a 5 | escolhe uma opção do menu Modo, com ele aberto |
 | P ou D | fixa ou apaga a conversa, com o menu dela aberto |
 | Enter | abre o endereço digitado na barra do navegador |
@@ -105,6 +108,19 @@ Cada conversa da lista tem um botão "…". Ele abre um menu com duas opções:
   como uso recente. No menu, a opção passa a ser "Desafixar".
 - **Apagar:** abre a janela "Excluir conversa?", que espera a confirmação. Apagar remove a
   conversa deste computador; o que já foi enviado ao modelo não volta.
+
+### Imagens
+
+Depois de tirar um print (Win+Shift+S ou a tecla Print Screen), aperte Ctrl+V na caixa de
+mensagem. A imagem vira um anexo, com a miniatura e o nome, e o assistente a vê junto com o
+texto. Um clique na miniatura remove o anexo. Também dá para anexar arquivo PNG, JPG, GIF ou
+WebP pelo botão + ou arrastando para a janela.
+
+Um print colado com mais de 1568 pixels no lado maior é reduzido antes de ir, para gastar menos
+tokens; arquivo anexado vai como está, até 4 MB. A imagem vai inteira para o serviço do modelo,
+como qualquer mensagem, e fica guardada dentro da conversa, que cresce com cada imagem. Os
+modelos da Z.ai enxergam imagem (conferido com o glm-5.4). Um modelo local só aceita se for dos
+que enxergam; os pequenos em geral não.
 
 ### Auxiliares
 
