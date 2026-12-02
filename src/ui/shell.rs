@@ -247,7 +247,18 @@ impl App {
                 );
                 col.set_width(width);
 
-                if let Some((text, is_error)) = self.banner.clone() {
+                if let Some((attempt, of)) = self.retrying {
+                    // A resposta não chegou e o assistente vai pedir de novo.
+                    col.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.label(theme::label(
+                            format!("A resposta travou. Pedindo de novo ({attempt} de {of})…"),
+                            13.0,
+                            theme::MUTED,
+                        ));
+                    });
+                    col.add_space(6.0);
+                } else if let Some((text, is_error)) = self.banner.clone() {
                     col.horizontal(|ui| {
                         ui.add_space(14.0);
                         ui.label(theme::label(

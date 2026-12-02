@@ -124,11 +124,6 @@ pub fn notices(conversation: &mut Conversation) -> Vec<String> {
     notes
 }
 
-/// Como um aviso do programa começa e termina dentro da mensagem do usuário.
-/// Ele vai para o modelo e não aparece na conversa.
-pub const NOTICE: &str = "<aviso_do_programa>";
-const NOTICE_END: &str = "</aviso_do_programa>";
-
 /// O aviso de que o usuário desfez uma alteração. Sem ele, o modelo seguiria
 /// achando que o arquivo está como ele gravou.
 pub fn notice(change: &FileChange) -> String {
@@ -142,7 +137,9 @@ pub fn notice(change: &FileChange) -> String {
     } else {
         "O arquivo voltou a ser o que era antes dessa alteração."
     };
-    format!("{NOTICE}O usuário desfez, no aplicativo, {what}. {state} Leia o arquivo antes de mexer nele de novo.{NOTICE_END}")
+    crate::model::program_notice(&format!(
+        "O usuário desfez, no aplicativo, {what}. {state} Leia o arquivo antes de mexer nele de novo."
+    ))
 }
 
 /// A pasta de cópias de uma conversa. `None` para um id que não é de conversa,
@@ -217,7 +214,7 @@ pub fn restore(folder: &Path, change: &FileChange) -> Result<(), String> {
 /// Se o arquivo ainda está igual ao que o assistente gravou. Arquivo que
 /// desapareceu depois conta como intacto: devolver a versão anterior não
 /// apaga nada. A interface pergunta isto antes de tentar [`undo`], para
-// explicar o caso do arquivo que mudou depois.
+/// explicar o caso do arquivo que mudou depois.
 pub fn is_intact(folder: &Path, change: &FileChange) -> Result<bool, String> {
     let after = copy(folder, change, "after")?;
     match std::fs::read(&change.path) {
@@ -894,7 +891,7 @@ mod tests {
         assert_eq!(notes.len(), 3, "{notes:?}");
         for note in &notes {
             assert!(
-                note.starts_with(NOTICE) && note.ends_with(NOTICE_END),
+                note.starts_with(crate::model::NOTICE) && note.ends_with("</aviso_do_programa>"),
                 "{note}"
             );
             assert!(note.contains("O usuário desfez, no aplicativo"), "{note}");

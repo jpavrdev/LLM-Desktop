@@ -4,12 +4,37 @@ use crate::model::{Block, Turn, Usage};
 use crate::sse;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+/// Quanto tempo o servidor pode ficar sem mandar nada numa resposta. Um modelo
+/// em trabalho manda pedaços sem parar; silêncio por todo esse tempo é pedido
+/// travado do lado de lá. Passando disso, a conexão é dada por perdida e o
+/// assistente pede a resposta de novo (ver `agent::ask_model`).
+pub(crate) const QUIET_LIMIT: Duration = Duration::from_secs(120);
+
+/// O mesmo para um servidor no próprio computador. Ele pode demorar para
+/// carregar um modelo na memória antes de mandar a primeira palavra.
+pub(crate) const QUIET_LIMIT_LOCAL: Duration = Duration::from_secs(600);
+
+/// O erro quando o servidor ficou em silêncio até o limite. Como começa sempre
+/// igual, `worth_retrying` o reconhece.
+pub(crate) const QUIET: &str = "O servidor parou de responder no meio da resposta.";
+
+/// Como começam os erros de conexão caída no meio da resposta.
+pub(crate) const DROPPED: &str = "A conexão caiu no meio da resposta: ";
+
+/// O erro quando o servidor fechou a conexão antes de terminar a resposta.
+pub(crate) const CUT_SHORT: &str =
+    "A conexão caiu no meio da resposta: o servidor fechou a conexão antes do fim.";
 
 #[derive(Debug, Clone, Copy)]
 pub enum StreamEvent<'a> {
     Text(&'a str),
     Thinking(&'a str),
+    /// O modelo começou uma chamada de ferramenta. Ainda não há o que executar.
+    ToolCall,
 }
 
 #[derive(Debug, Default)]
@@ -28,24 +53,67 @@ pub struct Client {
     base_url: String,
     api_key: String,
     model: String,
-    max_tokens: u32,
+    /// O teto de tokens pedido ao serviço. Baixa sozinho quando o serviço o
+    /// recusa (cada modelo tem o seu), e fica para as chamadas seguintes.
+    max_tokens: AtomicU32,
     /// Nível de raciocínio pedido ao modelo (`low`, `medium`, `high`, `max`).
     /// `None` deixa o modelo no padrão dele.
     effort: Option<String>,
+    /// Quanto tempo o servidor pode ficar em silêncio (ver [`QUIET_LIMIT`]).
+    quiet: Duration,
+}
+
+/// O cliente de rede, com o limite de espera de cada leitura.
+fn agent(quiet: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(quiet)
+        .build()
+}
+
+/// Se o endereço é de um servidor no próprio computador.
+pub(crate) fn is_local_address(base_url: &str) -> bool {
+    let rest = base_url.split("://").nth(1).unwrap_or(base_url);
+    // Entre colchetes fica um endereço IPv6; fora deles, o nome vai até a
+    // barra ou até a porta.
+    let host = match rest.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
+        None => rest.split(['/', ':']).next().unwrap_or(""),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host == "0.0.0.0"
+        || host.starts_with("127.")
 }
 
 impl Client {
     pub fn new(base_url: &str, api_key: &str, model: &str, max_tokens: u32) -> Self {
+        let quiet = if is_local_address(base_url) {
+            QUIET_LIMIT_LOCAL
+        } else {
+            QUIET_LIMIT
+        };
         Client {
-            agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(30))
-                .build(),
+            agent: agent(quiet),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             model: model.to_string(),
-            max_tokens,
+            max_tokens: AtomicU32::new(max_tokens),
             effort: None,
+            quiet,
         }
+    }
+
+    /// Muda quanto tempo o servidor pode ficar em silêncio. Os testes usam.
+    #[cfg(test)]
+    pub(crate) fn with_quiet_limit(mut self, quiet: Duration) -> Self {
+        self.agent = agent(quiet);
+        self.quiet = quiet;
+        self
+    }
+
+    pub(crate) fn quiet_limit(&self) -> Duration {
+        self.quiet
     }
 
     /// Define quanto o modelo pensa antes de responder.
@@ -66,25 +134,39 @@ impl Client {
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<Outcome, String> {
         let mut history: Vec<Value> = messages.iter().map(|t| t.to_api()).collect();
-        match self.request(system, &history, tools, on_event) {
-            Ok(outcome) => Ok(outcome),
-            Err(message) => {
-                // Alguns modelos recusam receber o raciocínio de volta. Nesse
-                // caso, tenta mais uma vez sem os blocos de raciocínio.
-                let has_thinking = history.iter().any(|m| {
-                    m["content"]
-                        .as_array()
-                        .is_some_and(|b| block_has_thinking(b))
-                });
-                if message.starts_with("HTTP 400") && has_thinking {
-                    for message_value in &mut history {
-                        if let Some(blocks) = message_value["content"].as_array_mut() {
-                            blocks.retain(|b| b["type"] != "thinking");
+        let mut limit = self.max_tokens.load(Ordering::Relaxed);
+        loop {
+            match self.request(system, &history, tools, limit, on_event) {
+                Ok(outcome) => return Ok(outcome),
+                // O serviço não aceita o teto pedido: cada modelo tem o seu.
+                // Tenta com metade, e guarda o que ele aceitar.
+                Err(message) if limit_refused(&message) => {
+                    let Some(lower) = smaller_limit(limit) else {
+                        return Err(message);
+                    };
+                    limit = lower;
+                    self.max_tokens.store(limit, Ordering::Relaxed);
+                }
+                Err(message) => {
+                    // Alguns modelos recusam receber o raciocínio de volta. Nesse
+                    // caso, tenta mais uma vez sem os blocos de raciocínio.
+                    let has_thinking = history.iter().any(|m| {
+                        m["content"]
+                            .as_array()
+                            .is_some_and(|b| block_has_thinking(b))
+                    });
+                    if message.starts_with("HTTP 400") && has_thinking {
+                        for message_value in &mut history {
+                            if let Some(blocks) = message_value["content"].as_array_mut() {
+                                blocks.retain(|b| b["type"] != "thinking");
+                            }
+                        }
+                        match self.request(system, &history, tools, limit, on_event) {
+                            Ok(outcome) => return Ok(outcome),
+                            Err(message) => return Err(message),
                         }
                     }
-                    self.request(system, &history, tools, on_event)
-                } else {
-                    Err(message)
+                    return Err(message);
                 }
             }
         }
@@ -95,11 +177,12 @@ impl Client {
         system: &str,
         history: &[Value],
         tools: &[Value],
+        max_tokens: u32,
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<Outcome, String> {
         let mut body = json!({
             "model": self.model,
-            "max_tokens": self.max_tokens,
+            "max_tokens": max_tokens,
             "stream": true,
             "system": system,
             "messages": history,
@@ -132,7 +215,11 @@ impl Client {
                 });
             }
             Err(ureq::Error::Transport(t)) => {
-                return Err(format!("Não consegui conectar ao servidor: {t}"))
+                return Err(if connection_dropped(&t) {
+                    format!("A conexão com o servidor caiu: {t}")
+                } else {
+                    format!("Não consegui conectar ao servidor: {t}")
+                })
             }
         };
 
@@ -144,6 +231,8 @@ impl Client {
         let mut usage = Usage::default();
         let mut stop_reason: Option<String> = None;
         let mut cancelled = false;
+        // O servidor disse que a resposta acabou.
+        let mut saw_end = false;
         // O raciocínio termina quando começa o texto ou a chamada de ferramenta.
         let started = Instant::now();
         let mut thought_for: Option<Duration> = None;
@@ -152,7 +241,7 @@ impl Client {
             let event = match sse::read_event(&mut reader) {
                 Ok(Some(e)) => e,
                 Ok(None) => break,
-                Err(e) => return Err(format!("A conexão caiu no meio da resposta: {e}")),
+                Err(e) => return Err(read_failed(&e)),
             };
             if event.name() == "error" {
                 return Err(describe_error(&event.data));
@@ -201,6 +290,9 @@ impl Client {
                                     String::new(),
                                 ),
                             );
+                            if !on_event(StreamEvent::ToolCall) {
+                                cancelled = true;
+                            }
                         }
                         _ => {}
                     }
@@ -242,12 +334,20 @@ impl Client {
                         merge_usage(&mut usage, u);
                     }
                 }
-                "message_stop" => break,
+                "message_stop" => {
+                    saw_end = true;
+                    break;
+                }
                 _ => {}
             }
             if cancelled {
                 break;
             }
+        }
+        // A resposta sempre termina com o motivo de parar. Se a conexão se
+        // fechou antes disso, ela caiu no meio.
+        if !cancelled && stop_reason.is_none() && !saw_end {
+            return Err(CUT_SHORT.to_string());
         }
 
         let had_thinking = kinds.values().any(|kind| *kind == 2);
@@ -289,6 +389,72 @@ impl Client {
     }
 }
 
+/// A chave que marca uma chamada de ferramenta cuja entrada não deu para ler.
+pub(crate) const BROKEN_INPUT: &str = "_erro_de_entrada";
+
+/// Se uma leitura da resposta parou porque o servidor ficou em silêncio até o
+/// limite. No Windows o limite vem como `TimedOut`; em outros sistemas, como
+/// `WouldBlock`.
+pub(crate) fn quiet_timeout(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+}
+
+/// Se a resposta acabou porque o servidor fechou a conexão sem terminá-la. O
+/// ureq avisa isso de três jeitos, conforme como a resposta vinha.
+pub(crate) fn cut_short(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::UnexpectedEof
+        || error.to_string().contains("decoding chunks")
+        || error.to_string().contains("before all bytes were read")
+}
+
+/// O erro de uma leitura da resposta, em palavras para o usuário.
+pub(crate) fn read_failed(error: &std::io::Error) -> String {
+    if quiet_timeout(error) {
+        QUIET.to_string()
+    } else if cut_short(error) {
+        CUT_SHORT.to_string()
+    } else {
+        format!("{DROPPED}{error}")
+    }
+}
+
+/// Se um erro ao pedir a resposta é daqueles que costumam passar sozinhos: a
+/// conexão caiu ou o servidor demorou demais. Recusa de conexão, endereço
+/// errado e certificado não mudam se tentar de novo.
+pub(crate) fn connection_dropped(error: &ureq::Transport) -> bool {
+    let mut source = Some(error as &(dyn std::error::Error + 'static));
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ErrorKind::TimedOut
+                    | ErrorKind::WouldBlock
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            );
+        }
+        source = cause.source();
+    }
+    false
+}
+
+/// Se um erro do serviço vale pedir de novo: a conexão caiu, o servidor parou
+/// de responder ou estava sobrecarregado. Erros de pedido (400), de chave
+/// (401, 403) e de servidor fechado são sempre iguais.
+pub(crate) fn worth_retrying(message: &str) -> bool {
+    let status = message
+        .strip_prefix("HTTP ")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|code| code.parse::<u16>().ok());
+    match status {
+        Some(408 | 429) => true,
+        Some(code) => (500..=599).contains(&code),
+        None => message.starts_with("A conexão") || message.starts_with(QUIET),
+    }
+}
+
 /// O JSON da chamada chega em pedaços. Se veio incompleto, a ferramenta
 /// recebe um objeto vazio e avisa o modelo do problema.
 pub(crate) fn parse_tool_input(partial: &str) -> Value {
@@ -297,7 +463,7 @@ pub(crate) fn parse_tool_input(partial: &str) -> Value {
         return json!({});
     }
     serde_json::from_str(trimmed).unwrap_or_else(|e| {
-        json!({ "_erro_de_entrada": format!("A entrada da chamada não é um JSON válido ({e}). Chame a ferramenta de novo com uma entrada correta."), "_recebido": truncated(partial, 2000) })
+        json!({ BROKEN_INPUT: format!("A entrada da chamada não é um JSON válido ({e}). Chame a ferramenta de novo com uma entrada correta."), "_recebido": truncated(partial, 2000) })
     })
 }
 
@@ -368,6 +534,31 @@ pub(crate) fn key_refused(detail: &str) -> String {
     }
 }
 
+/// Se um erro do serviço diz que o teto de tokens da resposta não serve: é
+/// maior do que o modelo aceita, ou a conversa mais o teto passam da janela.
+/// Cada serviço escreve isso de um jeito, mas todos citam o parâmetro.
+pub(crate) fn limit_refused(message: &str) -> bool {
+    if !(message.starts_with("HTTP 400") || message.starts_with("HTTP 422")) {
+        return false;
+    }
+    let text = message.to_lowercase();
+    [
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "output tokens",
+    ]
+    .iter()
+    .any(|name| text.contains(name))
+}
+
+/// O próximo teto a tentar: metade do atual, nunca abaixo do mínimo. `None`
+/// quando já está no mínimo e não há para onde baixar.
+pub(crate) fn smaller_limit(limit: u32) -> Option<u32> {
+    let floor = crate::config::MIN_ANSWER_TOKENS;
+    (limit > floor).then(|| (limit / 2).max(floor))
+}
+
 fn clip_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
@@ -406,6 +597,7 @@ pub(crate) fn describe_error(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     #[test]
     fn describes_api_errors() {
@@ -437,6 +629,366 @@ mod tests {
         assert!(parse_tool_input("{\"a\":")
             .get("_erro_de_entrada")
             .is_some());
+    }
+
+    #[test]
+    fn knows_when_the_service_refused_the_answer_limit() {
+        // Cada serviço reclama do teto de um jeito.
+        for message in [
+            "HTTP 400: invalid_request_error: max_tokens: 65536 > 16384, which is the maximum allowed",
+            "HTTP 400: Invalid 'max_tokens': must be less than or equal to 8192",
+            "HTTP 400: 'max_completion_tokens' is too large for this model",
+            "HTTP 400: max_output_tokens must be in the range [1, 8192]",
+            "HTTP 400: input length and max_tokens exceed context limit: 196000 + 65536 > 200000",
+            "HTTP 400: Output capacity is limited to 4096 tokens. Try reducing max_tokens",
+            "HTTP 422: max_tokens: Integer must be at most 4096",
+        ] {
+            assert!(limit_refused(message), "deveria reconhecer: {message}");
+        }
+        // Outros problemas não são do teto.
+        for message in [
+            "HTTP 400: prompt is too long: 250000 tokens > 200000 maximum",
+            "HTTP 400: API key not valid",
+            "HTTP 400: model 'x' not found",
+            "HTTP 401: max_tokens",
+            "HTTP 429: rate_limit_error: too many requests",
+            "HTTP 400: messages: roles must alternate",
+        ] {
+            assert!(!limit_refused(message), "não deveria reconhecer: {message}");
+        }
+    }
+
+    #[test]
+    fn the_limit_goes_down_by_halves_until_the_minimum() {
+        let mut limit = 65_536;
+        let mut tried = vec![limit];
+        while let Some(lower) = smaller_limit(limit) {
+            limit = lower;
+            tried.push(limit);
+        }
+        assert_eq!(tried, [65_536, 32_768, 16_384, 8_192, 4_096, 2_048, 1_024]);
+        assert_eq!(smaller_limit(1_500), Some(1_024));
+        assert_eq!(smaller_limit(1_024), None);
+    }
+
+    /// Lê um pedido HTTP inteiro: os bytes e onde começa o corpo.
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (Vec<u8>, usize) {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let (start, length) = loop {
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0, "o cliente fechou a conexão antes de enviar");
+            request.extend_from_slice(&buffer[..n]);
+            if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&request[..at]).to_string();
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                break (at + 4, length);
+            }
+        };
+        while request.len() < start + length {
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            request.extend_from_slice(&buffer[..n]);
+        }
+        (request, start)
+    }
+
+    /// Uma resposta completa da API Messages, terminando com "Olá".
+    const ANSWER: &str = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Olá\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    /// Um servidor com a API Messages: recusa os primeiros pedidos com o
+    /// erro dado e depois responde "Olá". Cada pedido chega pelo canal.
+    fn messages_server(refusals: usize, error: &str) -> (String, std::sync::mpsc::Receiver<Value>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let error = format!(
+            "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":{}}}}}",
+            json!(error)
+        );
+        std::thread::spawn(move || {
+            let mut refused = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (request, start) = read_http_request(&mut stream);
+                let _ = tx.send(serde_json::from_slice(&request[start..]).unwrap());
+                let (code, payload) = if refused < refusals {
+                    refused += 1;
+                    (400, error.clone())
+                } else {
+                    (200, ANSWER.to_string())
+                };
+                let head = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(payload.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (address, rx)
+    }
+
+    #[test]
+    fn lowers_the_limit_when_the_service_refuses_it() {
+        // A conversa mais o teto passam da janela: abaixar o teto resolve.
+        let (address, sent) = messages_server(
+            2,
+            "input length and max_tokens exceed context limit: 190000 + 65536 > 200000",
+        );
+        let client = Client::new(&address, "chave", "m", 65_536);
+        let outcome = client.stream("sistema", &[], &[], &mut |_| true).unwrap();
+        assert!(matches!(
+            outcome.blocks[..],
+            [Block::Text { ref text }] if text == "Olá"
+        ));
+        assert_eq!(outcome.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(outcome.usage.output_tokens, 3);
+
+        // O teto aceitado fica para as chamadas seguintes.
+        client.stream("sistema", &[], &[], &mut |_| true).unwrap();
+        let limits: Vec<u64> = sent
+            .try_iter()
+            .map(|request| request["max_tokens"].as_u64().unwrap())
+            .collect();
+        assert_eq!(limits, [65_536, 32_768, 16_384, 16_384]);
+    }
+
+    #[test]
+    fn gives_up_when_even_the_minimum_is_refused() {
+        let (address, sent) = messages_server(100, "max_tokens: too large for this model");
+        let client = Client::new(&address, "chave", "m", 65_536);
+        let error = client
+            .stream("sistema", &[], &[], &mut |_| true)
+            .unwrap_err();
+        assert!(
+            error.contains("HTTP 400") && error.contains("max_tokens"),
+            "{error}"
+        );
+        // Sete tentativas: de 65536 até 1024, e não desce mais.
+        assert_eq!(sent.try_iter().count(), 7);
+    }
+
+    /// Um servidor que lê cada pedido e faz com a conexão o que `serve`
+    /// mandar. O primeiro pedido é o número 0.
+    fn raw_server(
+        serve: impl Fn(usize, &mut std::net::TcpStream) + Send + Sync + 'static,
+    ) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let serve = std::sync::Arc::new(serve);
+        std::thread::spawn(move || {
+            for (number, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let _ = read_http_request(&mut stream);
+                let serve = std::sync::Arc::clone(&serve);
+                std::thread::spawn(move || serve(number, &mut stream));
+            }
+        });
+        address
+    }
+
+    /// Começa uma resposta por partes, sem dizer o tamanho.
+    fn start_chunks(stream: &mut std::net::TcpStream) {
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: \
+                  chunked\r\n\r\n",
+            )
+            .unwrap();
+    }
+
+    /// Manda um pedaço da resposta.
+    fn send_chunk(stream: &mut std::net::TcpStream, text: &str) {
+        let _ = stream.write_all(format!("{:x}\r\n{text}\r\n", text.len()).as_bytes());
+        let _ = stream.flush();
+    }
+
+    #[test]
+    fn a_server_that_goes_silent_is_given_up() {
+        // O primeiro pedido começa e o servidor fica calado; o segundo vai inteiro.
+        let address = raw_server(|number, stream| match number {
+            0 => {
+                start_chunks(stream);
+                send_chunk(
+                    stream,
+                    "event: content_block_delta\n\
+                     data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Ola\"}}\n\n",
+                );
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+            _ => {
+                start_chunks(stream);
+                send_chunk(stream, ANSWER);
+            }
+        });
+        let client =
+            Client::new(&address, "chave", "m", 1024).with_quiet_limit(Duration::from_millis(700));
+        let started = Instant::now();
+        let mut streamed = String::new();
+        let error = client
+            .stream("sistema", &[], &[], &mut |event| {
+                if let StreamEvent::Text(text) = event {
+                    streamed.push_str(text);
+                }
+                true
+            })
+            .unwrap_err();
+        assert_eq!(error, QUIET);
+        // Não esperou o servidor voltar: parou perto do limite.
+        assert!(
+            started.elapsed() < Duration::from_millis(2000),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            streamed, "Ola",
+            "o que chegou antes do silêncio foi entregue"
+        );
+        assert!(worth_retrying(&error));
+        // Uma conexão nova, depois disso, funciona normalmente.
+        let outcome = client.stream("sistema", &[], &[], &mut |_| true).unwrap();
+        assert!(matches!(
+            outcome.blocks[..],
+            [Block::Text { ref text }] if text == "Olá"
+        ));
+    }
+
+    #[test]
+    fn a_connection_cut_in_the_middle_is_worth_trying_again() {
+        // O servidor promete 4.000 bytes e manda só o começo.
+        let address = raw_server(|_, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4000\r\n\r\n\
+                  event: content_block_delta\n",
+            );
+        });
+        let client = Client::new(&address, "chave", "m", 1024);
+        let error = client
+            .stream("sistema", &[], &[], &mut |_| true)
+            .unwrap_err();
+        assert!(
+            error.starts_with("A conexão caiu no meio da resposta:"),
+            "{error}"
+        );
+        assert!(worth_retrying(&error));
+
+        // E quando o servidor fecha a conexão sem terminar a resposta, sem
+        // erro de rede nenhum: também caiu no meio.
+        let partial = ANSWER.split("event: message_delta").next().unwrap();
+        let address = raw_server(|_, stream| {
+            start_chunks(stream);
+            send_chunk(stream, partial);
+        });
+        let client = Client::new(&address, "chave", "m", 1024);
+        let error = client
+            .stream("sistema", &[], &[], &mut |_| true)
+            .unwrap_err();
+        assert_eq!(error, CUT_SHORT);
+        assert!(worth_retrying(&error));
+    }
+
+    #[test]
+    fn a_server_that_never_answers_is_given_up_too() {
+        // Aceita o pedido e não manda nem o começo da resposta.
+        let address = raw_server(|_, stream| {
+            std::thread::sleep(Duration::from_millis(2500));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        let client =
+            Client::new(&address, "chave", "m", 1024).with_quiet_limit(Duration::from_millis(500));
+        let started = Instant::now();
+        let error = client
+            .stream("sistema", &[], &[], &mut |_| true)
+            .unwrap_err();
+        assert!(
+            error.starts_with("A conexão com o servidor caiu:"),
+            "{error}"
+        );
+        assert!(worth_retrying(&error));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_closed_server_is_not_worth_trying_again() {
+        // Um endereço em que ninguém escuta.
+        let address = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let client = Client::new(&address, "chave", "m", 1024);
+        let error = client
+            .stream("sistema", &[], &[], &mut |_| true)
+            .unwrap_err();
+        assert!(
+            error.starts_with("Não consegui conectar ao servidor:"),
+            "{error}"
+        );
+        assert!(!worth_retrying(&error));
+    }
+
+    #[test]
+    fn knows_which_failures_deserve_another_try() {
+        for message in [
+            QUIET,
+            "A conexão caiu no meio da resposta: ConnectionReset",
+            "A conexão com o servidor caiu: https://exemplo.com: timed out",
+            "A conexão com https://exemplo.com/v1 caiu: recusou",
+            "HTTP 429: rate_limit_error: too many requests",
+            "HTTP 408: request timeout",
+            "HTTP 500: api_error: internal",
+            "HTTP 503: overloaded_error",
+        ] {
+            assert!(worth_retrying(message), "deveria tentar de novo: {message}");
+        }
+        for message in [
+            "Não consegui conectar ao servidor: ConnectionRefused",
+            "Ninguém respondeu em http://localhost:11434. Confira se o servidor está aberto.",
+            "HTTP 400: max_tokens: 65536 > 16384",
+            "HTTP 401: authentication_error: invalid api key",
+            "HTTP 404: model not found",
+            "O modelo não devolveu nada.",
+        ] {
+            assert!(!worth_retrying(message), "não deveria tentar: {message}");
+        }
+    }
+
+    #[test]
+    fn tells_local_addresses_from_remote_ones() {
+        for local in [
+            "http://localhost:11434",
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]:8080",
+            "https://LOCALHOST",
+        ] {
+            assert!(is_local_address(local), "{local}");
+        }
+        for remote in [
+            "https://api.z.ai",
+            "http://192.168.1.5:8080",
+            "https://openrouter.ai/api/v1",
+            "http://localhost.example.com",
+        ] {
+            assert!(!is_local_address(remote), "{remote}");
+        }
     }
 }
 

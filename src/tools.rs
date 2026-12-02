@@ -22,8 +22,9 @@ pub struct ToolContext {
     pub skills: Vec<Skill>,
     /// O navegador embutido, quando existe nesta versão.
     pub browser: Option<crate::browser::Handle>,
-    /// Quanto o assistente decide sozinho antes de agir.
-    pub mode: crate::agent::PermissionMode,
+    /// Quanto o assistente decide sozinho antes de agir. É o modo em vigor:
+    /// o usuário pode trocar no meio de uma execução (ver `agent::Mode`).
+    pub mode: crate::agent::Mode,
     /// Pasta das cópias dos arquivos alterados, para o usuário ver a diferença
     /// e desfazer (ver `changes`). Vazia, as gravações não deixam registro.
     pub changes: Option<PathBuf>,
@@ -1231,7 +1232,7 @@ mod tests {
             workspace,
             skills: Vec::new(),
             browser: None,
-            mode: crate::agent::PermissionMode::Manual,
+            mode: crate::agent::Mode::new(crate::agent::PermissionMode::Manual),
             changes: None,
         }
     }

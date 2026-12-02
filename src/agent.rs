@@ -1,18 +1,34 @@
 //! O loop do agente: chama o modelo, executa as ferramentas que ele pedir e
 //! repete até chegar à resposta final. Roda em uma thread separada da interface.
 
-use crate::api::{Client, StreamEvent};
+use crate::api::BROKEN_INPUT;
+use crate::api::{self, Client, Outcome, StreamEvent};
 use crate::helper;
-use crate::model::{Block, FileChange, HelperTrace, Role, Turn};
+use crate::model::{program_notice, Block, FileChange, HelperTrace, Role, Turn, Usage};
 use crate::tools::{self, ToolContext};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-/// Quantas rodadas de ferramenta um único pedido pode usar.
-const MAX_STEPS: usize = 40;
+/// Quantas rodadas de ferramenta um único pedido pode usar. É a trava contra
+/// repetição sem fim: um projeto inteiro, criado do zero, passa fácil de 40.
+const MAX_STEPS: usize = 100;
+
+/// Quantas vezes seguidas o assistente segue sozinho depois de a resposta
+/// bater no limite de tamanho. Passando disso, ele para e avisa: aí convém
+/// aumentar o limite.
+const MAX_CUT_CONTINUES: usize = 6;
+
+/// Pedaço das esperas em que se confere se o usuário cancelou.
+const POLL_SLEEP: Duration = Duration::from_millis(50);
+
+/// Quantas vezes o assistente pede de novo uma resposta que não chegou: a
+/// conexão caiu, o servidor ficou em silêncio ou estava sobrecarregado. Nada
+/// tinha rodado, então repetir o pedido não faz nada duas vezes.
+const MAX_RETRIES: usize = 3;
 
 /// Quantos auxiliares uma resposta pode chamar, somando todas as rodadas.
 /// Cada um custa uma conversa inteira de tokens: sem teto, um pedido mal
@@ -22,12 +38,53 @@ const MAX_HELPERS_PER_RUN: usize = 12;
 /// Resposta enviada à thread do agente quando o usuário cancela.
 const CANCEL: &str = "\u{0}cancelar";
 
+/// Os tempos de espera do agente. O padrão é o do aplicativo; os testes usam
+/// versões curtas.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Pace {
+    /// De quanto em quanto a thread do agente confere as coisas enquanto o
+    /// modelo trabalha. Precisa ser curto: é o que faz o botão de parar
+    /// responder na hora, mesmo com o servidor em silêncio.
+    pub poll: Duration,
+    /// Quanto esperar antes de cada nova tentativa de uma resposta que não
+    /// chegou.
+    pub retry_waits: [Duration; MAX_RETRIES],
+    /// Quanto se espera o resto da resposta quando o usuário para e o servidor
+    /// ainda está mandando alguma coisa.
+    pub grace: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace {
+            poll: Duration::from_millis(150),
+            retry_waits: [
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            ],
+            grace: Duration::from_secs(1),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
     /// O modelo começou uma nova resposta (depois de uma rodada de ferramentas).
     ResponseStarted,
     Text(String),
     Thinking(String),
+    /// A resposta não chegou: a conexão caiu ou o servidor parou de responder.
+    /// O programa vai pedir a mesma coisa de novo (`attempt` já conta esta
+    /// nova tentativa). O que a tentativa que falhou tinha posto na tela sai,
+    /// porque a próxima escreve a resposta inteira de novo: `drop_text` e
+    /// `drop_thinking` dizem quantos caracteres eram.
+    Retry {
+        attempt: usize,
+        of: usize,
+        drop_text: usize,
+        drop_thinking: usize,
+    },
     ToolStarted {
         id: String,
         name: String,
@@ -106,6 +163,19 @@ impl Engine {
                 let _ = sender.try_send(CANCEL.to_string());
             }
         }
+    }
+
+    /// Espera o tempo dado, em pedaços. Devolve `false` se o usuário cancelou
+    /// no caminho.
+    pub fn hold(&self, total: Duration) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < total {
+            if self.is_cancelled() {
+                return false;
+            }
+            std::thread::sleep(total.saturating_sub(started.elapsed()).min(POLL_SLEEP));
+        }
+        !self.is_cancelled()
     }
 
     /// Entrega a resposta do usuário a um pedido pendente.
@@ -205,6 +275,40 @@ impl PermissionMode {
             PermissionMode::Plan => "Criar um plano antes de fazer alterações.",
             PermissionMode::Bypass => "Nunca perguntar. Use por sua conta e risco.",
         }
+    }
+
+    /// O modo no código de um [`Mode`]: a posição em [`PermissionMode::ALL`],
+    /// começando em 1. Zero é "ainda não definido".
+    fn code(self) -> u8 {
+        (PermissionMode::ALL
+            .iter()
+            .position(|other| *other == self)
+            .unwrap_or(0)
+            + 1) as u8
+    }
+}
+
+/// O modo de permissão em vigor, compartilhado entre a interface e a thread
+/// do agente. Se o usuário troca de modo no meio de uma execução, vale na hora,
+/// inclusive para ficar mais restrito.
+#[derive(Clone, Debug)]
+pub struct Mode(Arc<AtomicU8>);
+
+impl Mode {
+    pub fn new(mode: PermissionMode) -> Self {
+        Mode(Arc::new(AtomicU8::new(mode.code())))
+    }
+
+    /// O modo agora.
+    pub fn get(&self) -> PermissionMode {
+        usize::from(self.0.load(Ordering::Relaxed))
+            .checked_sub(1)
+            .and_then(|at| PermissionMode::ALL.get(at).copied())
+            .unwrap_or(PermissionMode::Automatic)
+    }
+
+    pub fn set(&self, mode: PermissionMode) {
+        self.0.store(mode.code(), Ordering::Relaxed);
     }
 }
 
@@ -313,6 +417,8 @@ pub fn spawn(request: Request) {
             egui,
         } = request;
         let base = history.len();
+        let client = Arc::new(client);
+        let pace = Pace::default();
         let (cancelled, error, notice) = drive(
             &engine,
             &client,
@@ -323,6 +429,7 @@ pub fn spawn(request: Request) {
             &always_allow,
             &tx,
             &egui,
+            &pace,
         );
         let appended = if history.len() > base {
             history[base..].to_vec()
@@ -348,7 +455,7 @@ pub fn spawn(request: Request) {
 #[allow(clippy::too_many_arguments)]
 fn drive(
     engine: &Engine,
-    client: &Backend,
+    client: &Arc<Backend>,
     system: &str,
     tool_defs: &[Value],
     tool_ctx: &ToolContext,
@@ -356,29 +463,33 @@ fn drive(
     always_allow: &Arc<Mutex<HashSet<String>>>,
     tx: &Sender<Event>,
     egui: &egui::Context,
+    pace: &Pace,
 ) -> (bool, Option<String>, Option<String>) {
     let mut steps = 0usize;
     let mut helpers_used = 0usize;
+    // Respostas cortadas pelo limite de tamanho: quantas em sequência, para
+    // saber quando desistir de seguir sozinho, e quantas nesta execução, para
+    // contar ao usuário no fim.
+    let mut cuts_in_a_row = 0usize;
+    let mut cuts = 0usize;
+    // A próxima resposta emenda numa que foi cortada: o texto continua na
+    // mesma mensagem da tela, então não abre uma nova.
+    let mut continuing = false;
     loop {
         if engine.is_cancelled() {
             return (true, None, None);
         }
-        if send(tx, egui, Event::ResponseStarted).is_err() {
+        if !continuing && send(tx, egui, Event::ResponseStarted).is_err() {
             return (false, None, None);
         }
-        let outcome = client.stream(system, history, tool_defs, &mut |event| {
-            let delivered = match event {
-                StreamEvent::Text(text) => send(tx, egui, Event::Text(text.to_string())).is_ok(),
-                StreamEvent::Thinking(text) => {
-                    send(tx, egui, Event::Thinking(text.to_string())).is_ok()
-                }
+        continuing = false;
+        let mut outcome =
+            match ask_model(engine, client, system, history, tool_defs, tx, egui, pace) {
+                Ok(outcome) => outcome,
+                // A interface deixou de escutar: não há o que fazer.
+                Err(None) => return (false, None, None),
+                Err(Some(message)) => return (engine.is_cancelled(), Some(message), None),
             };
-            delivered && !engine.is_cancelled()
-        });
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(message) => return (engine.is_cancelled(), Some(message), None),
-        };
         let cancelled = engine.is_cancelled();
         // Uma resposta sem nada pode acontecer com modelo local quando a
         // conversa passa do tamanho que ele aceita. Sem aviso, pareceria que
@@ -390,7 +501,7 @@ fn drive(
             Block::ToolResult { .. } => true,
         });
         if empty && !cancelled {
-            let advice = if matches!(client, Backend::OpenAi(_)) {
+            let advice = if matches!(client.as_ref(), Backend::OpenAi(_)) {
                 " O modelo local pode ter desistido porque a conversa passou do tamanho que ele \
                  aceita: comece uma conversa nova ou desligue as ferramentas dele em Modelos locais."
             } else {
@@ -402,14 +513,16 @@ fn drive(
                 None,
             );
         }
-        let notice = match outcome.stop_reason.as_deref() {
-            Some("max_tokens") => Some(
-                "A resposta foi cortada porque atingiu o limite de tamanho. Peça para continuar ou aumente o limite nas configurações."
-                    .to_string(),
-            ),
-            Some("refusal") => Some("O modelo recusou responder a esse pedido.".to_string()),
-            _ => None,
-        };
+        let refused_politely = outcome.stop_reason.as_deref() == Some("refusal");
+        // Cortada pelo limite de tamanho: a chamada que veio pela metade não
+        // roda, porque a entrada dela está incompleta. O que chegou inteiro
+        // (texto e chamadas completas) fica, e o assistente segue sozinho.
+        let cut = outcome.stop_reason.as_deref() == Some("max_tokens");
+        let broke_call = cut && outcome.blocks.iter().any(is_broken_call);
+        if cut {
+            outcome.blocks.retain(|block| !is_broken_call(block));
+        }
+        cuts_in_a_row = if cut { cuts_in_a_row + 1 } else { 0 };
         let has_calls = outcome
             .blocks
             .iter()
@@ -421,18 +534,47 @@ fn drive(
                 _ => false,
             });
             if has_content {
+                history.push(assistant_turn(outcome));
+            }
+            // Cortada e ainda dá para seguir: o programa diz ao modelo o que
+            // aconteceu e chama de novo, sem esperar o usuário.
+            if cut && !cancelled && cuts_in_a_row <= MAX_CUT_CONTINUES {
+                cuts += 1;
                 history.push(Turn {
-                    role: Role::Assistant,
-                    content: outcome.blocks,
+                    role: Role::User,
+                    content: vec![Block::Text {
+                        text: cut_instruction(has_content, false, broke_call),
+                    }],
                     attachments: Vec::new(),
-                    usage: Some(outcome.usage),
-                    thinking_ms: outcome.thinking_ms,
+                    usage: None,
+                    thinking_ms: None,
                     helper_traces: Vec::new(),
                     file_changes: Vec::new(),
                 });
+                continuing = true;
+                continue;
             }
+            let notice = if refused_politely {
+                Some("O modelo recusou responder a esse pedido.".to_string())
+            } else if cut {
+                Some(format!(
+                    "A resposta foi cortada {} pelo limite de tamanho. Aumente o limite de \
+                     tamanho da resposta nas configurações, ou peça para continuar.",
+                    times(cuts_in_a_row)
+                ))
+            } else if cuts > 0 {
+                Some(format!(
+                    "A resposta foi longa: bateu no limite de tamanho {} e o assistente \
+                     seguiu sozinho. Se isso se repetir, aumente o limite de tamanho da \
+                     resposta nas configurações.",
+                    times(cuts)
+                ))
+            } else {
+                None
+            };
             return (cancelled, None, notice);
         }
+        cuts += usize::from(cut);
 
         if cancelled {
             // A chamada foi interrompida antes de terminar; não dá para executá-la.
@@ -456,15 +598,7 @@ fn drive(
                 _ => None,
             })
             .collect();
-        history.push(Turn {
-            role: Role::Assistant,
-            content: outcome.blocks,
-            attachments: Vec::new(),
-            usage: Some(outcome.usage),
-            thinking_ms: outcome.thinking_ms,
-            helper_traces: Vec::new(),
-            file_changes: Vec::new(),
-        });
+        history.push(assistant_turn(outcome));
 
         // O resultado de cada chamada, na ordem em que foram feitas.
         let mut results: Vec<Option<Block>> = calls.iter().map(|_| None).collect();
@@ -523,10 +657,12 @@ fn drive(
                 running.push((
                     position,
                     scope.spawn({
-                        let (engine, client, tool_ctx, tx, egui, gate) =
-                            (engine, client, tool_ctx, tx, egui, &gate);
+                        let (engine, client, tool_ctx, tx, egui, gate, pace) =
+                            (engine, client, tool_ctx, tx, egui, &gate, pace);
                         let (id, task) = (id.clone(), task.to_string());
-                        move || helper::run(engine, client, tool_ctx, &id, &task, tx, egui, gate)
+                        move || {
+                            helper::run(engine, client, tool_ctx, &id, &task, tx, egui, gate, pace)
+                        }
                     }),
                 ));
             }
@@ -586,7 +722,7 @@ fn drive(
                     } => format!("{summary} (arquivo de chaves ou senhas)"),
                     _ => summary,
                 };
-                if requires_approval(tool_ctx.mode, &name, &input, always_allow, tool_ctx) {
+                if requires_approval(tool_ctx.mode.get(), &name, &input, always_allow, tool_ctx) {
                     let decision = engine.wait_for(
                         Event::ApprovalRequested {
                             id: pending_id.clone(),
@@ -703,20 +839,28 @@ fn drive(
             return (false, None, None);
         }
 
+        let mut content: Vec<Block> = results
+            .into_iter()
+            .enumerate()
+            .map(|(position, result)| {
+                result.unwrap_or_else(|| {
+                    refused(
+                        &calls[position].0,
+                        "Interrompido pelo usuário antes de executar.",
+                    )
+                })
+            })
+            .collect();
+        if cut {
+            // Depois dos resultados, o programa conta ao modelo o que
+            // aconteceu, para ele seguir do ponto em passos menores.
+            content.push(Block::Text {
+                text: cut_instruction(false, true, broke_call),
+            });
+        }
         history.push(Turn {
             role: Role::User,
-            content: results
-                .into_iter()
-                .enumerate()
-                .map(|(position, result)| {
-                    result.unwrap_or_else(|| {
-                        refused(
-                            &calls[position].0,
-                            "Interrompido pelo usuário antes de executar.",
-                        )
-                    })
-                })
-                .collect(),
+            content,
             attachments: Vec::new(),
             usage: None,
             thinking_ms: None,
@@ -726,6 +870,20 @@ fn drive(
 
         if engine.is_cancelled() {
             return (true, None, None);
+        }
+        if cut && cuts_in_a_row > MAX_CUT_CONTINUES {
+            // Cada resposta ainda roda algumas chamadas, mas o modelo não
+            // consegue acabar uma sem bater no limite: melhor parar e avisar.
+            return (
+                false,
+                None,
+                Some(format!(
+                    "A resposta foi cortada {} seguidas pelo limite de tamanho, mesmo \
+                     depois de cada chamada que rodou. Aumente o limite de tamanho da \
+                     resposta nas configurações, ou peça para continuar.",
+                    times(cuts_in_a_row)
+                )),
+            );
         }
         steps += 1;
         if steps >= MAX_STEPS {
@@ -751,11 +909,289 @@ fn drive(
     }
 }
 
+/// O que a thread que lê a resposta manda à thread do agente.
+enum Piece {
+    Text(String),
+    Thinking(String),
+    /// O modelo começou uma chamada de ferramenta.
+    ToolCall,
+    Done(Result<Outcome, String>),
+}
+
+/// Como uma tentativa de obter a resposta terminou.
+enum Ended {
+    /// O leitor devolveu a resposta, ou o erro.
+    Done(Result<Outcome, String>),
+    /// O usuário pediu para parar.
+    Stopped,
+}
+
+/// O que uma tentativa da resposta entregou à interface.
+#[derive(Default)]
+struct Delivered {
+    text: String,
+    thinking: String,
+    tool_call: bool,
+}
+
+/// Pede uma resposta ao modelo, entregando à interface o que chega. A leitura
+/// da rede fica numa thread à parte, e a thread do agente só confere o que
+/// chegou de tempos em tempos. Assim ela repara no pedido de parar na hora,
+/// mesmo com o servidor em silêncio, e pede a resposta de novo sozinha quando
+/// a conexão cai ou o servidor para de produzir. O servidor da Z.ai manda
+/// "pings" de manutenção durante a resposta, por isso o silêncio se mede pelo
+/// que o modelo produz, não pelo que chega pela rede.
+///
+/// `Err(None)` quando a interface deixou de escutar; `Err(Some(mensagem))`
+/// quando a resposta não veio nem tentando de novo.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_model(
+    engine: &Engine,
+    client: &Arc<Backend>,
+    system: &str,
+    history: &[Turn],
+    tool_defs: &[Value],
+    tx: &Sender<Event>,
+    egui: &egui::Context,
+    pace: &Pace,
+) -> Result<Outcome, Option<String>> {
+    // Tentativas já repetidas desta resposta.
+    let mut attempt = 0usize;
+    let quiet = client.quiet_limit();
+    loop {
+        let (pieces_tx, pieces) = std::sync::mpsc::channel::<Piece>();
+        {
+            let engine = engine.clone();
+            let client = Arc::clone(client);
+            let (system, history, tool_defs) =
+                (system.to_string(), history.to_vec(), tool_defs.to_vec());
+            std::thread::spawn(move || {
+                let result = client.stream(&system, &history, &tool_defs, &mut |event| {
+                    let piece = match event {
+                        StreamEvent::Text(text) => Piece::Text(text.to_string()),
+                        StreamEvent::Thinking(text) => Piece::Thinking(text.to_string()),
+                        StreamEvent::ToolCall => Piece::ToolCall,
+                    };
+                    // Para de ler assim que ninguém mais escuta ou o usuário cancela.
+                    pieces_tx.send(piece).is_ok() && !engine.is_cancelled()
+                });
+                let _ = pieces_tx.send(Piece::Done(result));
+            });
+        }
+        let started = Instant::now();
+        // Quando o modelo produziu alguma coisa pela última vez. Se parar de
+        // produzir por mais tempo do que o limite, o pedido está travado.
+        let mut produced = started;
+        // O raciocínio termina quando começa o texto ou a chamada de ferramenta.
+        let mut thought_for: Option<Duration> = None;
+        let mut delivered = Delivered::default();
+        let ended = loop {
+            match pieces.recv_timeout(pace.poll) {
+                Ok(Piece::Text(text)) => {
+                    produced = Instant::now();
+                    thought_for.get_or_insert_with(|| started.elapsed());
+                    delivered.text.push_str(&text);
+                    if send(tx, egui, Event::Text(text)).is_err() {
+                        return Err(None);
+                    }
+                }
+                Ok(Piece::Thinking(text)) => {
+                    produced = Instant::now();
+                    delivered.thinking.push_str(&text);
+                    if send(tx, egui, Event::Thinking(text)).is_err() {
+                        return Err(None);
+                    }
+                }
+                Ok(Piece::ToolCall) => {
+                    produced = Instant::now();
+                    thought_for.get_or_insert_with(|| started.elapsed());
+                    delivered.tool_call = true;
+                }
+                Ok(Piece::Done(result)) => break Ended::Done(result),
+                // O leitor morreu sem dizer por quê.
+                Err(RecvTimeoutError::Disconnected) => {
+                    break Ended::Done(Err(
+                        "A resposta não pôde ser lida por um erro do programa.".to_string(),
+                    ));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if engine.is_cancelled() {
+                        break Ended::Stopped;
+                    }
+                    if produced.elapsed() >= quiet {
+                        break Ended::Done(Err(api::QUIET.to_string()));
+                    }
+                }
+            }
+            if engine.is_cancelled() {
+                break Ended::Stopped;
+            }
+        };
+        let result = match ended {
+            Ended::Done(result) => result,
+            Ended::Stopped => {
+                // Se a resposta ainda estava chegando, o leitor devolve logo o
+                // que juntou. Se o servidor estava calado, fica com o que tinha
+                // chegado até aqui.
+                return Ok(match finished(&pieces, pace.grace) {
+                    Some(Ok(partial)) => partial,
+                    _ => interrupted(&delivered, thought_for),
+                });
+            }
+        };
+        let message = match result {
+            Ok(outcome) => return Ok(outcome),
+            Err(message) => message,
+        };
+        let again =
+            !engine.is_cancelled() && attempt < MAX_RETRIES && api::worth_retrying(&message);
+        if !again {
+            return Err(Some(if attempt == 0 {
+                message
+            } else {
+                format!(
+                    "{message} Tentei de novo {} e não consegui.",
+                    times(attempt)
+                )
+            }));
+        }
+        // Nada tinha rodado: dá para pedir a mesma coisa de novo. O que a
+        // tentativa que falhou pôs na tela sai, porque a próxima escreve a
+        // resposta inteira de novo.
+        attempt += 1;
+        let told = send(
+            tx,
+            egui,
+            Event::Retry {
+                attempt,
+                of: MAX_RETRIES,
+                drop_text: delivered.text.chars().count(),
+                drop_thinking: delivered.thinking.chars().count(),
+            },
+        )
+        .is_ok();
+        if !told {
+            return Err(None);
+        }
+        if !engine.hold(pace.retry_waits[attempt - 1]) {
+            return Ok(Outcome::default());
+        }
+    }
+}
+
+/// Espera, por pouco tempo, o leitor devolver o que juntou da resposta.
+fn finished(pieces: &Receiver<Piece>, grace: Duration) -> Option<Result<Outcome, String>> {
+    let started = Instant::now();
+    loop {
+        match pieces.recv_timeout(grace.saturating_sub(started.elapsed())) {
+            Ok(Piece::Done(result)) => return Some(result),
+            // O texto que ainda estava a caminho vem antes do fim.
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// A resposta como estava quando o usuário parou e o servidor não disse mais
+/// nada: o texto e o raciocínio que chegaram e, se uma chamada de ferramenta
+/// tinha começado, a marca dela (ela não roda).
+fn interrupted(delivered: &Delivered, thought_for: Option<Duration>) -> Outcome {
+    let mut blocks = Vec::new();
+    if !delivered.thinking.is_empty() {
+        blocks.push(Block::Thinking {
+            thinking: delivered.thinking.clone(),
+            signature: None,
+        });
+    }
+    if !delivered.text.is_empty() {
+        blocks.push(Block::Text {
+            text: delivered.text.clone(),
+        });
+    }
+    if delivered.tool_call {
+        blocks.push(Block::ToolUse {
+            id: String::new(),
+            name: String::new(),
+            input: Value::Null,
+        });
+    }
+    let thinking_ms = (!delivered.thinking.is_empty())
+        .then(|| thought_for.unwrap_or_default().as_millis() as u64);
+    Outcome {
+        blocks,
+        stop_reason: None,
+        usage: Usage::default(),
+        thinking_ms,
+    }
+}
+
+impl Backend {
+    /// Quanto tempo o servidor em uso pode ficar sem produzir nada.
+    pub(crate) fn quiet_limit(&self) -> Duration {
+        match self {
+            Backend::Claude(client) => client.quiet_limit(),
+            Backend::OpenAi(client) => client.quiet_limit(),
+        }
+    }
+}
+
 fn refused(id: &str, message: &str) -> Block {
     Block::ToolResult {
         tool_use_id: id.to_string(),
         content: message.to_string(),
         is_error: true,
+    }
+}
+
+/// O turno do assistente com a resposta que acabou de chegar.
+fn assistant_turn(outcome: crate::api::Outcome) -> Turn {
+    Turn {
+        role: Role::Assistant,
+        content: outcome.blocks,
+        attachments: Vec::new(),
+        usage: Some(outcome.usage),
+        thinking_ms: outcome.thinking_ms,
+        helper_traces: Vec::new(),
+        file_changes: Vec::new(),
+    }
+}
+
+/// Chamada de ferramenta cuja entrada veio incompleta: a resposta foi cortada
+/// no meio dela.
+fn is_broken_call(block: &Block) -> bool {
+    matches!(block, Block::ToolUse { input, .. } if input.get(BROKEN_INPUT).is_some())
+}
+
+/// O que o programa diz ao modelo quando a resposta dele é cortada pelo limite
+/// de tamanho, para ele seguir do ponto certo. `wrote_text`: ele já tinha
+/// escrito texto; `ran_calls`: as chamadas completas rodaram; `broke_call`:
+/// uma chamada ficou pela metade e não rodou.
+fn cut_instruction(wrote_text: bool, ran_calls: bool, broke_call: bool) -> String {
+    let said = if ran_calls {
+        "As chamadas acima rodaram, mas a sua resposta foi cortada pelo limite de tamanho. \
+         Continue a tarefa do ponto onde parou, em passos menores: menos chamadas por resposta \
+         e menos conteúdo em cada chamada."
+    } else if broke_call {
+        "A sua resposta foi cortada pelo limite de tamanho no meio de uma chamada, e essa \
+         chamada não rodou. Refaça-a com o conteúdo dividido em partes menores e continue a \
+         tarefa do ponto onde parou."
+    } else if wrote_text {
+        "A sua resposta foi cortada pelo limite de tamanho no meio do texto. Continue \
+         exatamente de onde parou, sem repetir o que já escreveu."
+    } else {
+        "A sua resposta foi cortada pelo limite de tamanho antes de você escrever qualquer \
+         coisa: o raciocínio ocupou tudo o que cabia. Responda agora ao que foi pedido, sem \
+         planejar tudo de uma vez: pense curto e faça o próximo passo."
+    };
+    program_notice(said)
+}
+
+/// "1 vez", "7 vezes".
+fn times(count: usize) -> String {
+    if count == 1 {
+        "1 vez".to_string()
+    } else {
+        format!("{count} vezes")
     }
 }
 
@@ -984,7 +1420,7 @@ mod tests {
             workspace: workspace.clone(),
             skills: Vec::new(),
             browser: None,
-            mode: PermissionMode::Manual,
+            mode: Mode::new(PermissionMode::Manual),
             changes: None,
         };
         let ask = |mode, name: &str, input: &Value, always: &Arc<Mutex<HashSet<String>>>| {
@@ -1226,12 +1662,14 @@ mod tests {
 mod delegation_tests {
     use super::*;
     use crate::config::ToolsMode;
+    use crate::model::is_program_notice;
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::mpsc::Receiver;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     const END_TOOLS: &str = "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\
@@ -1276,6 +1714,57 @@ mod delegation_tests {
     /// Uma resposta de erro do serviço.
     fn failure(code: u16, body: &str) -> (u16, String) {
         (code, body.to_string())
+    }
+
+    /// O fim de uma resposta cortada pelo limite de tamanho.
+    const END_CUT: &str =
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
+
+    /// Uma resposta de texto cortada pelo limite de tamanho.
+    fn cut_text(text: &str) -> (u16, String) {
+        (
+            200,
+            format!(
+                "{}{END_CUT}{USAGE}data: [DONE]\n\n",
+                chunk(json!({"role":"assistant","content":text}))
+            ),
+        )
+    }
+
+    /// Uma resposta em que o modelo só pensou, e foi cortado pelo limite de
+    /// tamanho antes de escrever qualquer coisa.
+    fn cut_thinking() -> (u16, String) {
+        (
+            200,
+            format!(
+                "{}{END_CUT}{USAGE}data: [DONE]\n\n",
+                chunk(
+                    json!({"role":"assistant","content":"","reasoning_content":"pensando sem parar"})
+                )
+            ),
+        )
+    }
+
+    /// Uma resposta com chamadas de ferramenta cortada pelo limite de tamanho.
+    fn cut_calls(list: &[(&str, Value)]) -> (u16, String) {
+        let (code, body) = calls(list);
+        (code, body.replace(END_TOOLS, END_CUT))
+    }
+
+    /// Uma resposta cortada no meio de uma chamada: a entrada dela vem pela
+    /// metade e não fecha o JSON.
+    fn cut_inside_call(name: &str, half_arguments: &str) -> (u16, String) {
+        (
+            200,
+            format!(
+                "{}{END_CUT}{USAGE}data: [DONE]\n\n",
+                chunk(
+                    json!({"role":"assistant","content":"","tool_calls":[{"index":0,
+                    "id":"call_0","type":"function",
+                    "function":{"name":name,"arguments":half_arguments}}]})
+                )
+            ),
+        )
     }
 
     /// Se o pedido é de um auxiliar (o prompt dele se apresenta assim).
@@ -1323,6 +1812,167 @@ mod delegation_tests {
             request.extend_from_slice(&buffer[..n]);
         }
         (request, start)
+    }
+
+    /// Roda o assistente num modo que pode ser trocado no meio da execução.
+    /// `on_event` vê cada evento da interface (é a interface do teste, que
+    /// responde "deny" aos pedidos de aprovação). Devolve também quantos
+    /// pedidos houve.
+    fn run_in_switchable_mode(
+        address: &str,
+        workspace: &std::path::Path,
+        mode: &Mode,
+        on_event: impl FnMut(&Mode, &Engine, &Event) + Send + 'static,
+    ) -> (Vec<Turn>, bool, Option<String>, usize) {
+        let client = Arc::new(Backend::OpenAi(
+            crate::openai::Client::new(address, "", "teste", 2048).local(8192),
+        ));
+        let system = system_prompt(Some(workspace), "", PermissionMode::Automatic);
+        let tool_defs = tools::definitions_for(ToolsMode::All);
+        let tool_ctx = ToolContext {
+            workspace: workspace.to_path_buf(),
+            skills: Vec::new(),
+            browser: None,
+            mode: mode.clone(),
+            changes: None,
+        };
+        let engine = Engine::new();
+        let (tx, rx) = std::sync::mpsc::channel::<Event>();
+        let answered = std::thread::spawn({
+            let (mode, engine) = (mode.clone(), engine.clone());
+            move || {
+                let mut asked = 0;
+                let mut on_event = on_event;
+                for event in rx {
+                    if matches!(event, Event::ApprovalRequested { .. }) {
+                        asked += 1;
+                    }
+                    on_event(&mode, &engine, &event);
+                    if let Event::ApprovalRequested { id, .. } = event {
+                        let _ = engine.respond(&id, "deny");
+                    }
+                }
+                asked
+            }
+        });
+        let always_allow = Arc::new(Mutex::new(HashSet::new()));
+        let egui = egui::Context::default();
+        let mut history = vec![Turn {
+            role: Role::User,
+            content: vec![Block::Text {
+                text: "vai".to_string(),
+            }],
+            attachments: Vec::new(),
+            usage: None,
+            thinking_ms: None,
+            helper_traces: Vec::new(),
+            file_changes: Vec::new(),
+        }];
+        let (cancelled, error, notice) = drive(
+            &engine,
+            &client,
+            &system,
+            &tool_defs,
+            &tool_ctx,
+            &mut history,
+            &always_allow,
+            &tx,
+            &egui,
+            &fast(),
+        );
+        drop(tx);
+        let asked = answered.join().unwrap();
+        let _ = notice;
+        (history, cancelled, error, asked)
+    }
+
+    /// Os dois comandos pedem confirmação no Automático (parecem arriscados) e
+    /// não fazem nada: a pasta de teste não é um repositório.
+    fn risky_commands() -> (u16, String) {
+        calls(&[
+            (
+                "run_command",
+                json!({"command": "git push --force origin main"}),
+            ),
+            (
+                "run_command",
+                json!({"command": "git push --force origin develop"}),
+            ),
+        ])
+    }
+
+    /// Desligar as perguntas no meio de uma execução vale para o que ainda
+    /// não tinha rodado.
+    #[test]
+    fn switching_off_the_questions_applies_to_what_is_still_to_run() {
+        let workspace = workspace();
+        let (address, _) = server(move |request| {
+            if results(request).is_empty() {
+                risky_commands()
+            } else {
+                text("fim")
+            }
+        });
+        let mode = Mode::new(PermissionMode::Automatic);
+        let (history, cancelled, error, asked) =
+            run_in_switchable_mode(&address, &workspace, &mode, |mode, _, event| {
+                // O usuário desliga as perguntas ao ver o primeiro pedido.
+                if matches!(event, Event::ApprovalRequested { .. }) {
+                    mode.set(PermissionMode::Bypass);
+                }
+            });
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!((cancelled, error), (false, None));
+        // O primeiro pediu (e foi negado); o segundo já rodou sem perguntar.
+        assert_eq!(asked, 1);
+        let results = history[2].tool_results();
+        assert_eq!(results[0].1, "O usuário não autorizou esta ação.");
+        // O segundo rodou: o git respondeu (com erro, porque a pasta não é um
+        // repositório), em vez de a chamada ser recusada.
+        assert!(
+            !results[1].1.contains("autorizou") && results[1].1.contains("git"),
+            "{results:?}"
+        );
+    }
+
+    /// Ligar as perguntas no meio de uma execução vale para o que ainda não
+    /// tinha rodado.
+    #[test]
+    fn switching_on_the_questions_applies_to_what_is_still_to_run() {
+        let workspace = workspace();
+        let (address, _) = server(move |request| {
+            if results(request).is_empty() {
+                // O primeiro comando demora um pouco: é quando o modo muda.
+                calls(&[
+                    (
+                        "run_command",
+                        json!({"command": "Start-Sleep -Milliseconds 800; echo primeiro"}),
+                    ),
+                    (
+                        "run_command",
+                        json!({"command": "git push --force origin main"}),
+                    ),
+                ])
+            } else {
+                text("fim")
+            }
+        });
+        let mode = Mode::new(PermissionMode::Bypass);
+        let (history, cancelled, error, asked) =
+            run_in_switchable_mode(&address, &workspace, &mode, |mode, _, event| {
+                if matches!(event, Event::ToolStarted { .. }) {
+                    mode.set(PermissionMode::Manual);
+                }
+            });
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!((cancelled, error), (false, None));
+        // O primeiro rodou sem perguntar; o segundo já pediu.
+        assert_eq!(asked, 1, "{history:?}");
+        let results = history[2].tool_results();
+        assert!(results[0].1.contains("primeiro"), "{results:?}");
+        assert_eq!(results[1].1, "O usuário não autorizou esta ação.");
     }
 
     /// Um servidor de mentira com a API de chat da OpenAI. `script` recebe o
@@ -1385,6 +2035,13 @@ mod delegation_tests {
         finished: Vec<(u64, u64)>,
         /// O registro de alteração que veio com cada ferramenta terminada.
         changed: Vec<Option<FileChange>>,
+        /// Quantas mensagens do assistente a interface viu começar.
+        responses: usize,
+        /// As vezes que o programa pediu a resposta de novo: (tentativa, total,
+        /// caracteres de texto e de raciocínio que a tentativa falida pôs na tela).
+        retries: Vec<(usize, usize, usize, usize)>,
+        /// Todo o texto que chegou à tela, na ordem.
+        written: String,
     }
 
     impl Seen {
@@ -1392,6 +2049,14 @@ mod delegation_tests {
             let mut seen = Seen::default();
             for event in rx {
                 match event {
+                    Event::ResponseStarted => seen.responses += 1,
+                    Event::Text(text) => seen.written.push_str(&text),
+                    Event::Retry {
+                        attempt,
+                        of,
+                        drop_text,
+                        drop_thinking,
+                    } => seen.retries.push((attempt, of, drop_text, drop_thinking)),
                     Event::ToolStarted { name, .. } => seen.started.push(name),
                     Event::HelperStep { output: None, .. } => seen.begun += 1,
                     Event::HelperStep {
@@ -1408,6 +2073,19 @@ mod delegation_tests {
         }
     }
 
+    /// Os tempos de espera curtos, para os testes irem depressa.
+    fn fast() -> Pace {
+        Pace {
+            poll: Duration::from_millis(10),
+            retry_waits: [
+                Duration::from_millis(30),
+                Duration::from_millis(30),
+                Duration::from_millis(30),
+            ],
+            grace: Duration::from_millis(60),
+        }
+    }
+
     /// Roda o assistente contra o servidor de mentira, num modo que não pede
     /// nada. `after_start` roda em outra thread logo no começo.
     fn run(
@@ -1416,15 +2094,30 @@ mod delegation_tests {
         prompt: &str,
         after_start: impl FnOnce(Engine) + Send + 'static,
     ) -> (Vec<Turn>, bool, Option<String>, Seen) {
-        let client =
-            Backend::OpenAi(crate::openai::Client::new(address, "", "teste", 2048).local(8192));
+        let (history, cancelled, error, _, seen) =
+            run_noticing(address, workspace, prompt, after_start);
+        (history, cancelled, error, seen)
+    }
+
+    /// O mesmo, dizendo também o aviso com que a execução terminou.
+    fn run_noticing(
+        address: &str,
+        workspace: &std::path::Path,
+        prompt: &str,
+        after_start: impl FnOnce(Engine) + Send + 'static,
+    ) -> (Vec<Turn>, bool, Option<String>, Option<String>, Seen) {
+        let client = Arc::new(Backend::OpenAi(
+            crate::openai::Client::new(address, "", "teste", 2048)
+                .local(8192)
+                .with_quiet_limit(Duration::from_millis(400)),
+        ));
         let system = system_prompt(Some(workspace), "", PermissionMode::Bypass);
         let tool_defs = tools::definitions_for(ToolsMode::All);
         let tool_ctx = ToolContext {
             workspace: workspace.to_path_buf(),
             skills: Vec::new(),
             browser: None,
-            mode: PermissionMode::Bypass,
+            mode: Mode::new(PermissionMode::Bypass),
             // Com pasta de cópias, as gravações deixam registro (só é criada
             // se alguma ferramenta gravar).
             changes: Some(workspace.join("_copias")),
@@ -1449,7 +2142,7 @@ mod delegation_tests {
             helper_traces: Vec::new(),
             file_changes: Vec::new(),
         }];
-        let (cancelled, error, _) = drive(
+        let (cancelled, error, notice) = drive(
             &engine,
             &client,
             &system,
@@ -1459,9 +2152,10 @@ mod delegation_tests {
             &always_allow,
             &tx,
             &egui,
+            &fast(),
         );
         drop(tx);
-        (history, cancelled, error, seen.join().unwrap())
+        (history, cancelled, error, notice, seen.join().unwrap())
     }
 
     /// Os pedidos que chegaram ao servidor, separados em auxiliares e do assistente.
@@ -1639,7 +2333,7 @@ mod delegation_tests {
         let workspace = workspace();
         let (address, sent) = server(move |request| {
             if is_helper(request) {
-                failure(500, "{\"error\":{\"message\":\"falhou\"}}")
+                failure(400, "{\"error\":{\"message\":\"pedido inválido\"}}")
             } else if results(request).is_empty() {
                 calls(&[("delegate_task", json!({"tarefa": "qualquer coisa"}))])
             } else {
@@ -1656,7 +2350,7 @@ mod delegation_tests {
         let (_, content, is_error) = history[2].tool_results()[0].clone();
         assert!(is_error, "{content}");
         assert!(
-            content.starts_with("O auxiliar não conseguiu continuar: ") && content.contains("500"),
+            content.starts_with("O auxiliar não conseguiu continuar: ") && content.contains("400"),
             "{content}"
         );
         assert!(history[2].helper_traces[0].steps.is_empty());
@@ -1667,7 +2361,329 @@ mod delegation_tests {
             history[3].text()
         );
         let (helpers, _) = requests(&sent);
-        assert_eq!(helpers.len(), 1, "erro que não é limite não se repete");
+        assert_eq!(helpers.len(), 1, "erro de pedido não se repete");
+    }
+
+    #[test]
+    fn a_helper_answers_when_the_connection_drops_or_the_server_fails() {
+        let workspace = workspace();
+        // O servidor falha duas vezes, uma delas derrubando a conexão, e na
+        // terceira responde.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (address, _) = server({
+            let hits = hits.clone();
+            move |request| {
+                if is_helper(request) {
+                    return match hits.fetch_add(1, AtomicOrdering::SeqCst) {
+                        0 => failure(503, "{\"error\":{\"message\":\"sobrecarregado\"}}"),
+                        1 => failure(500, "{\"error\":{\"message\":\"falhou\"}}"),
+                        _ => text("Li: ok"),
+                    };
+                }
+                if results(request).is_empty() {
+                    calls(&[("delegate_task", json!({"tarefa": "de novo"}))])
+                } else {
+                    text("fim")
+                }
+            }
+        });
+        let (history, _, error, _) = run(&address, &workspace, "vai", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!(error, None);
+        assert_eq!(history[2].tool_results()[0].1, "Li: ok");
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 3);
+    }
+
+    /// Um servidor que sempre falha: o auxiliar tenta de novo até o limite e
+    /// conta ao assistente.
+    #[test]
+    fn a_helper_gives_up_after_too_many_failures() {
+        let workspace = workspace();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (address, _) = server({
+            let hits = hits.clone();
+            move |request| {
+                if is_helper(request) {
+                    hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    return failure(503, "{\"error\":{\"message\":\"sobrecarregado\"}}");
+                }
+                if results(request).is_empty() {
+                    calls(&[("delegate_task", json!({"tarefa": "de novo"}))])
+                } else {
+                    text("fim")
+                }
+            }
+        });
+        let (history, _, error, _) = run(&address, &workspace, "vai", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!(error, None, "o erro do auxiliar não derruba o assistente");
+        let (_, content, is_error) = history[2].tool_results()[0].clone();
+        assert!(is_error, "{content}");
+        assert!(
+            content.ends_with("Tentei de novo 3 vezes e não consegui."),
+            "{content}"
+        );
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), MAX_RETRIES + 1);
+    }
+
+    /// Como `server`, mas quem escreve na conexão é o script: serve para os
+    /// servidores que caem no meio da resposta ou ficam calados. O script
+    /// recebe o número do pedido (o primeiro é 0), o corpo dele e a conexão.
+    fn raw_server(
+        serve: impl Fn(usize, &str, &mut std::net::TcpStream) + Send + Sync + 'static,
+    ) -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let serve = Arc::new(serve);
+        let number = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (request, start) = read_request(&mut stream);
+                if request.starts_with(b"GET /api/version") {
+                    let payload = "{\"error\":\"not found\"}";
+                    let head = format!(
+                        "HTTP/1.1 404 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(payload.as_bytes());
+                    continue;
+                }
+                let body = String::from_utf8_lossy(&request[start..]).to_string();
+                let _ = tx.send(body.clone());
+                let serve = Arc::clone(&serve);
+                let number = number.fetch_add(1, AtomicOrdering::SeqCst);
+                std::thread::spawn(move || serve(number, &body, &mut stream));
+            }
+        });
+        (address, rx)
+    }
+
+    /// Começa uma resposta por partes, sem dizer o tamanho.
+    fn start_chunks(stream: &mut std::net::TcpStream) {
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\
+              \r\n",
+        );
+    }
+
+    /// Manda um pedaço da resposta.
+    fn send_chunk(stream: &mut std::net::TcpStream, text: &str) {
+        let _ = stream.write_all(format!("{:x}\r\n{text}\r\n", text.len()).as_bytes());
+        let _ = stream.flush();
+    }
+
+    /// Uma resposta inteira, em pedaços.
+    fn send_whole(stream: &mut std::net::TcpStream, payload: &str) {
+        start_chunks(stream);
+        send_chunk(stream, payload);
+    }
+
+    /// Promete uma resposta comprida, manda o começo e fecha a conexão.
+    fn cut_off(stream: &mut std::net::TcpStream, written: &str) {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4000\r\n\
+                    \r\n";
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(written.as_bytes());
+    }
+
+    #[test]
+    fn a_connection_that_drops_is_tried_again_by_itself() {
+        let workspace = workspace();
+        let (address, sent) = raw_server(|number, _, stream| match number {
+            0 => cut_off(
+                stream,
+                &chunk(json!({"role":"assistant","content":"Resposta pela metade"})),
+            ),
+            _ => {
+                let (_, payload) = text("Pronto, terminei.");
+                send_whole(stream, &payload);
+            }
+        });
+        let (history, cancelled, error, seen) = run(&address, &workspace, "vai", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!((cancelled, error), (false, None));
+        assert_eq!(history[1].text(), "Pronto, terminei.");
+        // A interface foi avisada, e sabe o quanto tirar do fim da mensagem.
+        assert_eq!(
+            seen.retries,
+            vec![(1, MAX_RETRIES, "Resposta pela metade".chars().count(), 0)]
+        );
+        // O que chegou à tela, na ordem: o pedaço da tentativa que caiu e a
+        // resposta nova, que a interface emenda no lugar dele.
+        assert_eq!(seen.written, "Resposta pela metadePronto, terminei.");
+        // A nova tentativa emenda na mesma mensagem: nenhuma outra começou.
+        assert_eq!(seen.responses, 1);
+        let (_, mains) = requests(&sent);
+        assert_eq!(mains.len(), 2, "o mesmo pedido, duas vezes");
+        assert_eq!(mains[0], mains[1]);
+        assert_eq!(
+            history.len(),
+            2,
+            "só a resposta que chegou entra na conversa"
+        );
+    }
+
+    #[test]
+    fn a_server_that_goes_silent_is_tried_again_by_itself() {
+        let workspace = workspace();
+        let (address, _) = raw_server(|number, _, stream| match number {
+            // Começa a pensar e fica calado.
+            0 => {
+                start_chunks(stream);
+                send_chunk(
+                    stream,
+                    &chunk(json!({"role":"assistant","content":"","reasoning_content":"pensando"})),
+                );
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            _ => {
+                let (_, payload) = text("Pronto, terminei.");
+                send_whole(stream, &payload);
+            }
+        });
+        let started = Instant::now();
+        let (history, cancelled, error, seen) = run(&address, &workspace, "vai", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!((cancelled, error), (false, None));
+        assert_eq!(history[1].text(), "Pronto, terminei.");
+        // O limite de silêncio dos testes é de 400 ms: não esperou o servidor.
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            seen.retries,
+            vec![(1, MAX_RETRIES, 0, "pensando".chars().count())]
+        );
+        // O raciocínio da tentativa que não valeu fica de fora da resposta.
+        assert_eq!(history[1].thinking(), "");
+    }
+
+    #[test]
+    fn it_gives_up_when_the_connection_keeps_dropping() {
+        let workspace = workspace();
+        let (address, sent) = raw_server(|_, _, stream| {
+            cut_off(
+                stream,
+                &chunk(json!({"role":"assistant","content":"quase"})),
+            )
+        });
+        let (history, cancelled, error, seen) = run(&address, &workspace, "vai", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!(cancelled, false);
+        let error = error.expect("deveria avisar");
+        assert!(error.starts_with(crate::api::DROPPED), "{error}");
+        assert!(
+            error.ends_with("Tentei de novo 3 vezes e não consegui."),
+            "{error}"
+        );
+        assert_eq!(seen.retries, vec![(1, 3, 5, 0), (2, 3, 5, 0), (3, 3, 5, 0)]);
+        let (_, mains) = requests(&sent);
+        assert_eq!(mains.len(), MAX_RETRIES + 1);
+        assert_eq!(
+            history.len(),
+            1,
+            "a resposta que não chegou não entra na conversa"
+        );
+    }
+
+    #[test]
+    fn an_error_in_the_request_is_not_repeated() {
+        let workspace = workspace();
+        let (address, sent) =
+            server(move |_| failure(400, "{\"error\":{\"message\":\"pedido ruim\"}}"));
+        let (_, _, error, seen) = run(&address, &workspace, "vai", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        let error = error.expect("deveria avisar");
+        assert!(
+            error.starts_with("HTTP 400") && !error.contains("Tentei de novo"),
+            "{error}"
+        );
+        assert!(seen.retries.is_empty(), "{seen:?}");
+        let (_, mains) = requests(&sent);
+        assert_eq!(mains.len(), 1);
+    }
+
+    /// Parar com o servidor calado: a execução termina na hora, sem esperar o
+    /// limite de silêncio, e o que tinha chegado fica na conversa.
+    #[test]
+    fn stopping_answers_at_once_even_with_a_silent_server() {
+        let workspace = workspace();
+        let (address, _) = raw_server(|_, _, stream| {
+            start_chunks(stream);
+            send_chunk(
+                stream,
+                &chunk(json!({"role":"assistant","content":"Já ia dizendo que "})),
+            );
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let started = Instant::now();
+        let (history, cancelled, error, seen) = run(&address, &workspace, "vai", |engine| {
+            // Espera o texto chegar e pede para parar com o servidor calado.
+            std::thread::sleep(Duration::from_millis(150));
+            engine.cancel();
+        });
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_millis(1100),
+            "não deveria esperar o limite de silêncio: {:?}",
+            started.elapsed()
+        );
+        assert_eq!((cancelled, error), (true, None));
+        assert!(seen.retries.is_empty(), "parar não é tentar de novo");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].text(), "Já ia dizendo que ");
+    }
+
+    /// O mesmo quando o modelo tinha começado uma chamada de ferramenta: ela
+    /// não roda, e o usuário fica sabendo.
+    #[test]
+    fn stopping_with_a_call_being_prepared_does_not_run_it() {
+        let workspace = workspace();
+        let (address, _) = raw_server(|_, _, stream| {
+            start_chunks(stream);
+            send_chunk(
+                stream,
+                &chunk(
+                    json!({"role":"assistant","content":"","tool_calls":[{"index":0,"id":"call_0",
+                        "type":"function","function":{"name":"write_file","arguments":"{\"path\":"}}]}),
+                ),
+            );
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let (history, cancelled, error, notice, seen) =
+            run_noticing(&address, &workspace, "vai", |engine| {
+                std::thread::sleep(Duration::from_millis(150));
+                engine.cancel();
+            });
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!((cancelled, error), (true, None));
+        assert_eq!(
+            notice.as_deref(),
+            Some("Interrompido enquanto o modelo preparava uma chamada de ferramenta.")
+        );
+        assert!(seen.started.is_empty(), "a chamada não rodou: {seen:?}");
+        assert_eq!(
+            history.len(),
+            1,
+            "nada da resposta interrompida entra na conversa"
+        );
+        let mut repaired = history.clone();
+        assert!(!crate::model::repair_history(&mut repaired));
+        assert!(!workspace.join("local.txt").exists());
     }
 
     #[test]
@@ -1907,6 +2923,230 @@ mod delegation_tests {
         );
     }
 
+    /// O texto de um turno que só tem um bloco de texto.
+    fn only_text(turn: &Turn) -> &str {
+        match &turn.content[..] {
+            [Block::Text { text }] => text,
+            other => panic!("esperava só texto: {other:?}"),
+        }
+    }
+
+    /// Servidor que responde cada pedido com o item seguinte da lista.
+    fn scripted(replies: Vec<(u16, String)>) -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let replies = Mutex::new(replies.into_iter().rev().collect::<Vec<_>>());
+        let (address, _) = server(move |_request| {
+            counter.fetch_add(1, AtomicOrdering::SeqCst);
+            replies
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| text("acabou o roteiro"))
+        });
+        (address, hits)
+    }
+
+    #[test]
+    fn an_answer_cut_by_the_size_limit_goes_on_by_itself() {
+        let workspace = workspace();
+        let (address, sent) = server(move |request| {
+            // No primeiro pedido só vai a mensagem do usuário.
+            if request["messages"].as_array().map(Vec::len) == Some(2) {
+                cut_text("A primeira parte da resp")
+            } else {
+                text("osta, que veio depois do limite.")
+            }
+        });
+        let (history, cancelled, error, notice, seen) =
+            run_noticing(&address, &workspace, "escreva", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!((cancelled, error), (false, None));
+        assert_eq!(history.len(), 4, "{history:?}");
+        assert_eq!(history[1].role, Role::Assistant);
+        assert_eq!(only_text(&history[1]), "A primeira parte da resp");
+        // Entre as duas partes há um aviso do programa: o modelo recebe, o
+        // usuário não vê.
+        assert_eq!(history[2].role, Role::User);
+        let said = only_text(&history[2]);
+        assert!(
+            is_program_notice(said)
+                && said.contains("no meio do texto")
+                && said.contains("Continue exatamente de onde parou"),
+            "{said}"
+        );
+        assert_eq!(only_text(&history[3]), "osta, que veio depois do limite.");
+        // Para a interface é uma mensagem só: a continuação não abre outra.
+        assert_eq!(seen.responses, 1, "{seen:?}");
+        // O usuário fica sabendo, sem precisar fazer nada.
+        assert_eq!(
+            notice.as_deref(),
+            Some(
+                "A resposta foi longa: bateu no limite de tamanho 1 vez e o assistente \
+                 seguiu sozinho. Se isso se repetir, aumente o limite de tamanho da \
+                 resposta nas configurações."
+            )
+        );
+        // O aviso foi junto no pedido seguinte, depois do texto pela metade.
+        let (_, mains) = requests(&sent);
+        assert_eq!(mains.len(), 2);
+        let messages = mains[1]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2]["content"], "A primeira parte da resp");
+        assert!(messages[3]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<aviso_do_programa>"));
+    }
+
+    #[test]
+    fn thinking_that_used_the_whole_limit_is_asked_to_answer() {
+        let workspace = workspace();
+        let (address, hits) = scripted(vec![cut_thinking(), text("Resposta curta.")]);
+        let (history, _, error, notice, _) = run_noticing(&address, &workspace, "pense", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!(error, None);
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+        // O turno só de raciocínio não fica no histórico: não há o que mandar de volta.
+        assert_eq!(history.len(), 3, "{history:?}");
+        let said = only_text(&history[1]);
+        assert!(
+            is_program_notice(said)
+                && said.contains("antes de você escrever qualquer coisa")
+                && said.contains("pense curto"),
+            "{said}"
+        );
+        assert_eq!(history[2].role, Role::Assistant);
+        assert_eq!(only_text(&history[2]), "Resposta curta.");
+        assert!(
+            notice.as_deref().unwrap().contains("seguiu sozinho"),
+            "{notice:?}"
+        );
+    }
+
+    #[test]
+    fn a_call_cut_in_half_does_not_run() {
+        let workspace = workspace();
+        let (address, _) = scripted(vec![
+            cut_inside_call(
+                "write_file",
+                r#"{"path":"grande.txt","content":"linha 1\nlin"#,
+            ),
+            text("Agora vou por partes."),
+        ]);
+        let (history, _, error, _, seen) = run_noticing(&address, &workspace, "crie", |_| {});
+        let written = workspace.join("grande.txt").exists();
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!(error, None);
+        // Uma gravação com a entrada pela metade apagaria o arquivo.
+        assert!(!written, "a chamada cortada não pode rodar");
+        assert!(seen.started.is_empty(), "{seen:?}");
+        assert_eq!(history.len(), 3, "{history:?}");
+        let said = only_text(&history[1]);
+        assert!(
+            is_program_notice(said)
+                && said.contains("no meio de uma chamada")
+                && said.contains("não rodou"),
+            "{said}"
+        );
+        assert_eq!(only_text(&history[2]), "Agora vou por partes.");
+    }
+
+    #[test]
+    fn the_whole_calls_of_a_cut_answer_still_run() {
+        let workspace = workspace();
+        let (address, _) = server(move |request| {
+            if results(request).is_empty() {
+                cut_calls(&[("read_file", json!({"path": "a.txt"}))])
+            } else {
+                text("alpha vale 1.")
+            }
+        });
+        let (history, _, error, notice, seen) = run_noticing(&address, &workspace, "leia", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!(error, None);
+        assert_eq!(seen.started, ["read_file"]);
+        assert_eq!(history.len(), 4, "{history:?}");
+        // Os resultados vêm, e com eles o aviso de que a resposta foi cortada.
+        let results = history[2].tool_results();
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].1.contains("alpha=1") && !results[0].2,
+            "{results:?}"
+        );
+        let Block::Text { text: said, .. } = history[2].content.last().unwrap() else {
+            panic!(
+                "esperava o aviso depois dos resultados: {:?}",
+                history[2].content
+            )
+        };
+        assert!(
+            is_program_notice(said)
+                && said.contains("As chamadas acima rodaram")
+                && said.contains("passos menores"),
+            "{said}"
+        );
+        assert_eq!(only_text(&history[3]), "alpha vale 1.");
+        assert!(notice.as_deref().unwrap().contains("1 vez"), "{notice:?}");
+    }
+
+    #[test]
+    fn it_gives_up_after_too_many_cuts_in_a_row() {
+        let workspace = workspace();
+        let always = || cut_thinking();
+        let (address, hits) = scripted(
+            std::iter::repeat_with(always)
+                .take(MAX_CUT_CONTINUES + 2)
+                .collect(),
+        );
+        let (history, cancelled, error, notice, seen) =
+            run_noticing(&address, &workspace, "pense", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!((cancelled, error), (false, None));
+        // Segue sozinho até o teto; depois para e diz o que fazer.
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), MAX_CUT_CONTINUES + 1);
+        assert_eq!(history.len(), MAX_CUT_CONTINUES + 1, "{history:?}");
+        assert_eq!(
+            notice.as_deref(),
+            Some(
+                "A resposta foi cortada 7 vezes pelo limite de tamanho. Aumente o limite \
+             de tamanho da resposta nas configurações, ou peça para continuar."
+            )
+        );
+        assert_eq!(seen.responses, 1);
+    }
+
+    #[test]
+    fn every_cut_of_the_run_is_counted_for_the_user() {
+        let workspace = workspace();
+        let (address, _) = scripted(vec![
+            cut_text("parte 1,"),
+            cut_calls(&[("read_file", json!({"path": "a.txt"}))]),
+            cut_text("parte 2,"),
+            text("parte 3."),
+        ]);
+        let (history, _, error, notice, _) = run_noticing(&address, &workspace, "vá", |_| {});
+        std::fs::remove_dir_all(&workspace).unwrap();
+
+        assert_eq!(error, None);
+        assert!(
+            history.last().unwrap().text().contains("parte 3."),
+            "{history:?}"
+        );
+        assert!(notice.as_deref().unwrap().contains("3 vezes"), "{notice:?}");
+    }
+
+    #[test]
+    fn counts_cuts_in_plain_words() {
+        assert_eq!(times(1), "1 vez");
+        assert_eq!(times(7), "7 vezes");
+    }
+
     #[test]
     fn the_prompt_explains_artifacts() {
         let full = system_prompt(None, "", PermissionMode::Automatic);
@@ -1972,7 +3212,7 @@ mod live_tests {
     use std::path::PathBuf;
 
     struct Live {
-        client: Backend,
+        client: Arc<Backend>,
         system: String,
         tool_defs: Vec<Value>,
         tool_ctx: ToolContext,
@@ -1989,7 +3229,12 @@ mod live_tests {
         std::fs::create_dir_all(&workspace).ok()?;
         let skills = crate::skills::load_all(&crate::config::app_dir());
         Some(Live {
-            client: Backend::Claude(Client::new(&cfg.base_url, &cfg.api_key, &cfg.model, 4096)),
+            client: Arc::new(Backend::Claude(Client::new(
+                &cfg.base_url,
+                &cfg.api_key,
+                &cfg.model,
+                4096,
+            ))),
             system: system_prompt(
                 Some(&workspace),
                 &crate::skills::index_prompt(&skills),
@@ -2000,7 +3245,7 @@ mod live_tests {
                 workspace: workspace.clone(),
                 skills,
                 browser: None,
-                mode: PermissionMode::Manual,
+                mode: Mode::new(PermissionMode::Manual),
                 changes: None,
             },
             workspace,
@@ -2074,6 +3319,7 @@ mod live_tests {
             &always_allow,
             &tx,
             &egui,
+            &Pace::default(),
         );
         drop(tx);
         let (approvals, questions, streamed, started) = approver.join().unwrap();
@@ -2187,7 +3433,7 @@ mod live_tests {
             workspace: live.tool_ctx.workspace.clone(),
             skills: live.tool_ctx.skills.clone(),
             browser: None,
-            mode,
+            mode: Mode::new(mode),
             changes: None,
         };
         let engine = Engine::new();
@@ -2224,6 +3470,7 @@ mod live_tests {
             &always_allow,
             &tx,
             &egui,
+            &Pace::default(),
         );
         drop(tx);
         let (approvals, started) = approver.join().unwrap();
@@ -2397,6 +3644,7 @@ mod live_tests {
             &always_allow,
             &tx,
             &egui,
+            &Pace::default(),
         );
         drop(tx);
         let approvals = refuser.join().unwrap();
@@ -2477,8 +3725,8 @@ mod live_tests {
         let (history, error, approvals, started) = run_in_mode(
             &live,
             "Use a ferramenta delegate_task para passar a um auxiliar a tarefa de abrir a página \
-             https://example.com/ e dizer qual é o primeiro título dela. Não use o navegador. \
-             No fim responda só com o título que o auxiliar trouxe.",
+             https://example.com/ e dizer qual é o primeiro título dela, sem traduzir. Não use o \
+             navegador. No fim responda só com o título que o auxiliar trouxe, sem traduzir.",
             PermissionMode::Automatic,
             "deny",
         );
@@ -2494,10 +3742,22 @@ mod live_tests {
             1,
             "{started:?}"
         );
+        // O que o auxiliar devolveu é a prova de que ele leu a página de verdade.
+        // Na resposta final o modelo pode traduzir o título.
+        let brought: String = history
+            .iter()
+            .flat_map(Turn::tool_results)
+            .map(|(_, content, _)| content.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            final_text(&history).contains("example domain"),
-            "resposta final: {}",
-            final_text(&history)
+            brought.contains("example domain"),
+            "o que o auxiliar trouxe: {brought}"
+        );
+        let answer = final_text(&history);
+        assert!(
+            answer.contains("example domain") || answer.contains("exemplo de domínio"),
+            "resposta final: {answer}"
         );
         let traces: Vec<&HelperTrace> = history
             .iter()
@@ -2551,6 +3811,186 @@ mod live_tests {
         assert!(!crate::model::repair_history(&mut repaired));
     }
 
+    /// Roda o loop com um pedido, aprovando o que aparecer, e devolve também
+    /// o aviso do fim.
+    fn run_for_notice(
+        live: &Live,
+        prompt: &str,
+    ) -> (Vec<Turn>, bool, Option<String>, Option<String>) {
+        let engine = Engine::new();
+        let (tx, rx) = std::sync::mpsc::channel::<Event>();
+        let always_allow = Arc::new(Mutex::new(HashSet::new()));
+        let egui = egui::Context::default();
+        let approver_engine = engine.clone();
+        let approver = std::thread::spawn(move || {
+            for event in rx {
+                match event {
+                    Event::ApprovalRequested { id, .. } => {
+                        let _ = approver_engine.respond(&id, "allow");
+                    }
+                    Event::QuestionAsked { id, .. } => {
+                        let _ = approver_engine.respond(&id, "azul");
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut history = vec![user(prompt)];
+        let (cancelled, error, notice) = drive(
+            &engine,
+            &live.client,
+            &live.system,
+            &live.tool_defs,
+            &live.tool_ctx,
+            &mut history,
+            &always_allow,
+            &tx,
+            &egui,
+            &Pace::default(),
+        );
+        drop(tx);
+        approver.join().unwrap();
+        (history, cancelled, error, notice)
+    }
+
+    /// Com o modelo de verdade: uma resposta cortada pelo limite de tamanho
+    /// segue sozinha até o fim, sem o usuário pedir.
+    #[test]
+    #[ignore]
+    fn a_cut_answer_goes_on_with_the_real_model() {
+        let Some(mut live) = setup() else {
+            return;
+        };
+        let cfg = crate::config::Config::load();
+        // Teto pequeno de propósito: um parágrafo longo não cabe nele.
+        live.client = Arc::new(Backend::Claude(Client::new(
+            &cfg.base_url,
+            &cfg.api_key,
+            &cfg.model,
+            300,
+        )));
+        let (history, cancelled, error, notice) = run_for_notice(
+            &live,
+            "Sem usar ferramentas, escreva um parágrafo de cerca de 250 palavras sobre a \
+             história dos videogames, e termine a resposta com a palavra FIM.",
+        );
+        let _ = std::fs::remove_dir_all(&live.workspace);
+
+        eprintln!("aviso: {notice:?}");
+        for (index, turn) in history.iter().enumerate() {
+            eprintln!(
+                "  {index} {:?}: {:?}",
+                turn.role,
+                turn.content
+                    .iter()
+                    .map(|b| match b {
+                        Block::Text { text } => format!(
+                            "Texto({} caracteres) {}",
+                            text.chars().count(),
+                            text.chars().take(60).collect::<String>()
+                        ),
+                        Block::Thinking { thinking, .. } =>
+                            format!("Raciocínio({} caracteres)", thinking.chars().count()),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!((cancelled, error), (false, None));
+        // O limite bateu, e o assistente seguiu.
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("seguiu sozinho")),
+            "{notice:?}"
+        );
+        // E chegou ao fim que foi pedido.
+        assert!(
+            history
+                .last()
+                .is_some_and(|turn| turn.text().trim().ends_with("FIM")),
+            "{}",
+            history.last().map(Turn::text).unwrap_or_default()
+        );
+        let whole: String = history
+            .iter()
+            .filter(|turn| turn.role == Role::Assistant)
+            .map(Turn::text)
+            .collect();
+        assert!(
+            whole.contains("videogames")
+                || whole.contains("video games")
+                || whole.contains("jogos"),
+            "{whole}"
+        );
+        let mut repaired = history.clone();
+        assert!(!crate::model::repair_history(&mut repaired));
+    }
+
+    /// Com o modelo de verdade e o raciocínio no nível Alto (o padrão do
+    /// aplicativo), com um teto pequeno: a resposta é cortada e o aviso do
+    /// programa faz o modelo continuar até o fim que foi pedido.
+    #[test]
+    #[ignore]
+    fn a_cut_answer_goes_on_at_effort_high_with_the_real_model() {
+        let Some(mut live) = setup() else {
+            return;
+        };
+        let cfg = crate::config::Config::load();
+        // Teto baixo de propósito: um texto de 12 linhas, com raciocínio antes,
+        // não cabe nele e corta com certeza; e cabe nas continuações permitidas.
+        live.client = Arc::new(Backend::Claude(
+            Client::new(&cfg.base_url, &cfg.api_key, &cfg.model, 250).with_effort(Some("high")),
+        ));
+        let (history, cancelled, error, notice) = run_for_notice(
+            &live,
+            "Quero criar, em Rust, um jogo em bits estilo Mario, mas com a câmera de cima para \
+             baixo, igual Stardew Valley. Por enquanto, sem usar ferramentas, escreva um texto \
+             de exatamente 12 linhas sobre como esse jogo seria, nem uma linha a mais, e \
+             termine a última linha com a palavra FIM.",
+        );
+        let _ = std::fs::remove_dir_all(&live.workspace);
+
+        eprintln!("aviso: {notice:?}");
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (index, turn) in history.iter().enumerate() {
+            for block in &turn.content {
+                match block {
+                    Block::Text { text } => {
+                        let words: Vec<&str> = text.split_whitespace().collect();
+                        let head = words.iter().take(14).copied().collect::<Vec<_>>().join(" ");
+                        let tail = words.iter().rev().take(10).copied().collect::<Vec<_>>();
+                        eprintln!(
+                            "  {index} {:?} texto ({} caracteres) [{} … {}]",
+                            turn.role,
+                            text.chars().count(),
+                            head,
+                            tail.into_iter().rev().collect::<Vec<_>>().join(" ")
+                        );
+                    }
+                    Block::Thinking { thinking, .. } => {
+                        eprintln!("  {index} {:?} raciocínio: {}", turn.role, flat(thinking))
+                    }
+                    other => eprintln!("  {index} {:?}", other),
+                }
+            }
+        }
+        assert_eq!((cancelled, error), (false, None));
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("seguiu sozinho")),
+            "o raciocínio deveria ter batido no teto pelo menos uma vez: {notice:?}"
+        );
+        assert!(
+            history
+                .last()
+                .is_some_and(|turn| turn.text().trim().ends_with("FIM")),
+            "{}",
+            history.last().map(Turn::text).unwrap_or_default()
+        );
+    }
+
     /// O loop completo com um modelo local (Ollama aberto na máquina). O modelo
     /// é o de `GLM_DESKTOP_LOCAL_MODEL` ou o primeiro do servidor que saiba
     /// usar ferramentas; `GLM_DESKTOP_LOCAL_URL` aponta para outro servidor.
@@ -2578,10 +4018,10 @@ mod live_tests {
         std::fs::create_dir_all(&workspace).unwrap();
         let skills = crate::skills::load_all(&crate::config::app_dir());
         let live = Live {
-            client: Backend::OpenAi(
+            client: Arc::new(Backend::OpenAi(
                 crate::openai::Client::new(&base, "", &model, 2048)
                     .local(crate::ollama::DEFAULT_CONTEXT),
-            ),
+            )),
             // O prompt curto e as ferramentas de arquivos, que é o que o
             // aplicativo manda a um modelo local pequeno.
             system: compact_prompt(Some(&workspace), "", PermissionMode::Automatic, false),
@@ -2590,7 +4030,7 @@ mod live_tests {
                 workspace: workspace.clone(),
                 skills,
                 browser: None,
-                mode: PermissionMode::Automatic,
+                mode: Mode::new(PermissionMode::Automatic),
                 changes: None,
             },
             workspace,
@@ -2670,10 +4110,10 @@ mod live_tests {
         .unwrap();
         let skills = crate::skills::load_all(&crate::config::app_dir());
         let live = Live {
-            client: Backend::OpenAi(
+            client: Arc::new(Backend::OpenAi(
                 crate::openai::Client::new(&base, "", &model, 2048)
                     .local(crate::ollama::DEFAULT_CONTEXT),
-            ),
+            )),
             system: compact_prompt(
                 Some(&workspace),
                 &crate::skills::index_prompt(&skills),
@@ -2685,7 +4125,7 @@ mod live_tests {
                 workspace: workspace.clone(),
                 skills,
                 browser: None,
-                mode: PermissionMode::Automatic,
+                mode: Mode::new(PermissionMode::Automatic),
                 changes: None,
             },
             workspace,

@@ -85,6 +85,9 @@ pub struct App {
     /// Modo de permissão em vigor (Automático, Manual…). Vale enquanto o
     /// aplicativo estiver aberto; volta ao padrão na próxima vez.
     pub mode: agent::PermissionMode,
+    /// O mesmo modo, para a thread do agente ler na hora: uma troca no meio
+    /// de uma execução vale para o resto dela.
+    pub permission: agent::Mode,
     /// Confirmação pedida antes de ligar "Ignorar permissões".
     pub confirm_bypass: bool,
     /// Menu da barra de rodapé a manter aberto, só para conferir o visual
@@ -92,6 +95,9 @@ pub struct App {
     pub preview_menu: Option<String>,
     /// Quando começou a resposta em andamento, para o cronômetro de "Pensando".
     pub turn_started: Option<Instant>,
+    /// Enquanto o assistente pede de novo uma resposta que não chegou:
+    /// (tentativa, total).
+    pub retrying: Option<(usize, usize)>,
     /// Mensagens enfileiradas para depois da resposta atual.
     pub queued: VecDeque<QueuedMessage>,
     /// Marca que a resposta terminou e a fila pode andar.
@@ -326,9 +332,11 @@ impl App {
             show_settings: !ready && !has_local_models,
             show_api_key: false,
             mode: agent::PermissionMode::Automatic,
+            permission: agent::Mode::new(agent::PermissionMode::Automatic),
             confirm_bypass: false,
             preview_menu: None,
             turn_started: None,
+            retrying: None,
             queued: VecDeque::new(),
             send_queued: false,
             confirm_delete: None,
@@ -530,6 +538,35 @@ impl App {
                 });
                 conversation.refresh_title();
                 app.current = Some(conversation);
+            }
+            // Resposta que não chegou e vai ser pedida de novo: confere o aviso
+            // acima da caixa de mensagem, com o servidor calado ("tentando") e
+            // com texto já na tela ("tentando-texto").
+            Ok("tentando" | "tentando-texto") => {
+                let mut conversation = Conversation::new();
+                conversation.messages.push(Turn {
+                    role: Role::User,
+                    content: vec![Block::Text {
+                        text: "E aí, como ficou?".to_string(),
+                    }],
+                    attachments: Vec::new(),
+                    usage: None,
+                    thinking_ms: None,
+                    helper_traces: Vec::new(),
+                    file_changes: Vec::new(),
+                });
+                conversation.refresh_title();
+                app.current = Some(conversation);
+                app.busy = true;
+                app.turn_started = Some(Instant::now());
+                app.retrying = Some((2, 3));
+                chat_view::start_response(&mut app.live);
+                if std::env::var("GLM_DESKTOP_PREVIA").as_deref() == Ok("tentando-texto") {
+                    if let Item::Assistant { text, .. } = chat_view::push_text_target(&mut app.live)
+                    {
+                        text.push_str("Primeiro vou conferir o que já existe na pasta. ");
+                    }
+                }
             }
             // Delegação a auxiliares, sem gastar tokens: duas terminadas, na
             // conversa, e duas em andamento, para conferir o visual.
@@ -1002,6 +1039,7 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
         self.live.clear();
         self.pending.clear();
         self.turn_started = None;
+        self.retrying = None;
         // O que estava na fila era para a conversa anterior.
         self.queued.clear();
         // "Sempre nesta conversa" vale só até o fim dela.
@@ -1110,6 +1148,9 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
             .clone()
             .unwrap_or_else(tools::default_workspace);
         let workspace: Option<&std::path::Path> = Some(workspace_path.as_path());
+        // O teto de cada resposta: o limite escolhido, ou menos se a janela do
+        // modelo já estiver perto de fechar com a conversa.
+        let max_tokens = self.cfg.answer_limit(context::used(&current.messages));
         // O modelo em uso decide com quem o agente fala e por qual formato de
         // API: a Z.ai, um servidor local ou outro serviço de IA com a chave do
         // usuário. Modelos locais recebem o prompt em versão curta, porque têm
@@ -1117,7 +1158,6 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
         // navegador e as skills.
         let (client, system, tool_defs) = match self.cfg.other_model() {
             Some(model) => {
-                let max_tokens = self.cfg.max_tokens;
                 let backend = match model.source {
                     // Claude e compatíveis: a mesma API Messages da Z.ai, mas
                     // sem o nível de raciocínio, que é um recurso da Z.ai.
@@ -1160,7 +1200,7 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
                     &self.cfg.base_url,
                     &self.cfg.api_key,
                     &self.cfg.model,
-                    self.cfg.max_tokens,
+                    max_tokens,
                 )
                 .with_effort(self.cfg.effort());
                 (
@@ -1174,7 +1214,7 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
             workspace: workspace_path.clone(),
             skills: self.skills.clone(),
             browser: Some(self.browser.clone()),
-            mode: self.mode,
+            mode: self.permission.clone(),
             // Cada gravação deixa cópia das duas versões, para o usuário
             // desfazer.
             changes: self.changes_dir(&current.id),
@@ -1194,6 +1234,7 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
         self.rx = Some(rx);
         self.busy = true;
         self.turn_started = Some(Instant::now());
+        self.retrying = None;
         self.live.clear();
         self.pending.clear();
         self.banner = None;
@@ -1304,9 +1345,18 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
         self.start_run(ctx);
     }
 
+    /// Troca o modo de permissão: vale para a próxima execução e, no que
+    /// ainda não rodou, para a que estiver em andamento.
+    pub fn set_mode(&mut self, mode: agent::PermissionMode) {
+        self.mode = mode;
+        self.permission.set(mode);
+    }
+
     pub fn cancel_run(&mut self) {
         if self.busy {
             self.engine.cancel();
+            // Cede o lugar ao aviso de "Parando…".
+            self.retrying = None;
         }
     }
 
@@ -1315,11 +1365,22 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
             Event::ResponseStarted => {
                 chat_view::start_response(&mut self.live);
                 self.turn_started = Some(Instant::now());
+                self.retrying = None;
+            }
+            Event::Retry {
+                attempt,
+                of,
+                drop_text,
+                drop_thinking,
+            } => {
+                chat_view::rewind(&mut self.live, drop_text, drop_thinking);
+                self.retrying = Some((attempt, of));
             }
             Event::Text(delta) => {
                 if let Item::Assistant { text, .. } = chat_view::push_text_target(&mut self.live) {
                     text.push_str(&delta);
                 }
+                self.retrying = None;
                 self.scroll_to_bottom = true;
             }
             Event::Thinking(delta) => {
@@ -1328,10 +1389,12 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
                 {
                     thinking.push_str(&delta);
                 }
+                self.retrying = None;
                 self.scroll_to_bottom = true;
             }
             Event::ToolStarted { id, name, input } => {
                 let summary = tools::summarize(&name, &input);
+                self.retrying = None;
                 // A linha de uma delegação acompanha o auxiliar passo a passo.
                 let delegated = name == helper::TOOL;
                 // Artefato: a linha diz se cria ou atualiza, conforme o que a
@@ -1423,6 +1486,7 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
                 self.live.clear();
                 self.pending.clear();
                 self.turn_started = None;
+                self.retrying = None;
                 // Depois de um erro não manda o que estava na fila: o usuário
                 // decide se quer tentar de novo.
                 self.send_queued = false;
@@ -1475,6 +1539,7 @@ O último trimestre de 2026 fechou **21% acima** do anterior, puxado por dezembr
         self.live.clear();
         self.pending.clear();
         self.turn_started = None;
+        self.retrying = None;
         self.save_current();
         self.banner = if let Some(notice) = notice {
             Some((notice, false))

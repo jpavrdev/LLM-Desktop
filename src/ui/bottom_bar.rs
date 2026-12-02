@@ -366,7 +366,7 @@ impl App {
         });
         match chosen {
             Some(PermissionMode::Bypass) if current != PermissionMode::Bypass => confirm = true,
-            Some(mode) => self.mode = mode,
+            Some(mode) => self.set_mode(mode),
             None => {}
         }
         if confirm {
@@ -436,7 +436,7 @@ impl App {
                 });
             });
         if answer == Some(true) {
-            self.mode = PermissionMode::Bypass;
+            self.set_mode(PermissionMode::Bypass);
         }
         self.confirm_bypass = open && answer.is_none();
     }

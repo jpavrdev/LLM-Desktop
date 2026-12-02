@@ -205,6 +205,37 @@ Para outro modelo, informe o limite em Configurações, em Contexto do modelo. P
 locais, vale o campo `context` de cada um. O aplicativo não compacta conversas: no limite,
 comece outra e leve um resumo.
 
+Perto do limite, o teto de cada resposta diminui sozinho, para caber na janela do modelo.
+
+### Respostas longas
+
+Cada resposta tem um teto de tamanho, em Configurações, em "Limite de tamanho da resposta". O
+padrão é 65.536 tokens, e o raciocínio do modelo conta junto. É só um teto: por ser alto, não
+gasta mais. Se o serviço que você usa aceita menos, o programa abaixa até um valor que ele
+aceite.
+
+Quando uma resposta bate no teto, o assistente não para no meio da tarefa. O programa avisa o
+modelo do que aconteceu e ele continua de onde parou, sem você pedir nada. O texto emenda na
+mesma mensagem, e no fim aparece um aviso de que a resposta foi longa. Se isso se repetir,
+aumente o limite. Depois de sete cortes seguidos sem chegar ao fim, ele para e diz.
+
+Cada pedido pode usar até 100 rodadas de ferramenta. Passando disso, o assistente para e avisa:
+é a trava contra repetição sem fim.
+
+### Quando a conexão cai
+
+Se a conexão cair no meio da resposta, ou se o servidor ficar dois minutos sem produzir nada,
+o assistente pede a mesma resposta de novo, até três vezes. Nada tinha sido executado, então
+repetir o pedido não repete nada. Enquanto espera, aparece "A resposta travou. Pedindo de novo
+(2 de 3)…" acima da caixa de mensagem. Se a resposta não vier nem assim, ele avisa e você pode
+mandar de novo. Os auxiliares fazem o mesmo.
+
+Com um servidor no próprio computador, a espera é de dez minutos, porque carregar um modelo
+pode demorar.
+
+O botão de parar responde na hora, mesmo com o servidor em silêncio, e o que já tinha chegado
+fica na conversa.
+
 ### Barra de status
 
 Fica abaixo da caixa de mensagem, na ordem modelo, nível do raciocínio, modo e uso do plano.
@@ -214,6 +245,11 @@ O nível do raciocínio controla quanto o modelo pensa antes de responder: Leve,
 (padrão) e Máx. Níveis altos demoram mais e consomem mais do plano. Ele só existe nos modelos
 da Z.ai: com um modelo adicionado em uso (local ou de outro serviço), ele some da barra, e o
 anel de uso do plano dá lugar a uma marca com a origem do modelo: Local ou o nome do serviço.
+
+Enquanto o modelo pensa, o fim do raciocínio aparece chegando na conversa, para dar para ver
+que ele está trabalhando. Quando ele começa a responder, a linha se fecha e passa a dizer
+quanto pensou; um clique nela abre o raciocínio inteiro. Em tarefas grandes, com o nível Alto,
+ele pode pensar alguns minutos antes de cada passo. Se preferir mais rápido, baixe o nível.
 
 O menu Modelo tem três seções: Z.ai, Outras IAs e Neste computador.
 
@@ -229,7 +265,9 @@ O modo de permissão controla quanto o assistente decide sozinho:
 
 A detecção de comandos destrutivos no modo Automático usa uma lista de palavras-chave, não
 uma análise do comando. "Ignorar permissões" só liga depois de uma confirmação. O modo vale
-enquanto o programa estiver aberto e volta a Automático na próxima vez.
+enquanto o programa estiver aberto e volta a Automático na próxima vez. Trocar de modo no meio
+de uma resposta vale na hora para o que ainda não tinha rodado; um pedido que já está na tela
+continua esperando a sua resposta.
 
 Em qualquer modo, menos em Ignorar permissões, o assistente também pede confirmação para ler ou
 gravar arquivos de chaves e senhas, como a pasta `.ssh` e o `config.json` deste programa. Ele

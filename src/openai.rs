@@ -9,7 +9,7 @@ use crate::sse;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +215,14 @@ pub fn size_text(bytes: u64) -> String {
 /// valor baixo do que com o padrão dos servidores (0,7).
 pub const TEMPERATURE: f32 = 0.2;
 
+/// O cliente de rede, com o limite de espera de cada leitura.
+fn agent(quiet: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(quiet)
+        .build()
+}
+
 /// Cliente de um serviço com a API de chat da OpenAI: os servidores locais
 /// (Ollama, LM Studio, llama.cpp) e serviços como OpenAI, Gemini, DeepSeek,
 /// Groq, Mistral e OpenRouter.
@@ -223,25 +231,36 @@ pub struct Client {
     base_url: String,
     api_key: Option<String>,
     model: String,
-    max_tokens: u32,
+    /// O teto de tokens pedido ao serviço. Baixa sozinho quando o serviço o
+    /// recusa (cada modelo tem o seu), e fica para as chamadas seguintes.
+    max_tokens: AtomicU32,
     /// Tamanho do contexto, quando o servidor aceita pedi-lo a cada chamada.
     /// Só o Ollama aceita; por isso só os modelos locais o têm.
     context: Option<u32>,
     /// Se o servidor é o Ollama. Só se verifica nos endereços locais, uma vez.
     native: std::sync::OnceLock<bool>,
+    /// Quanto tempo o servidor pode ficar em silêncio numa resposta (ver
+    /// `api::QUIET_LIMIT`).
+    quiet: Duration,
 }
 
 impl Client {
     pub fn new(base_url: &str, api_key: &str, model: &str, max_tokens: u32) -> Self {
         let api_key = api_key.trim();
+        let quiet = if crate::api::is_local_address(base_url) {
+            crate::api::QUIET_LIMIT_LOCAL
+        } else {
+            crate::api::QUIET_LIMIT
+        };
         Client {
-            agent: ureq::AgentBuilder::new().build(),
+            agent: agent(quiet),
             base_url: normalize_base_url(base_url),
             api_key: (!api_key.is_empty()).then(|| api_key.to_string()),
             model: model.trim().to_string(),
-            max_tokens,
+            max_tokens: AtomicU32::new(max_tokens),
             context: None,
             native: std::sync::OnceLock::new(),
+            quiet,
         }
     }
 
@@ -250,7 +269,23 @@ impl Client {
     /// determinísticas.
     pub fn local(mut self, context: u32) -> Self {
         self.context = Some(context);
+        if self.quiet != crate::api::QUIET_LIMIT_LOCAL {
+            self.quiet = crate::api::QUIET_LIMIT_LOCAL;
+            self.agent = agent(self.quiet);
+        }
         self
+    }
+
+    /// Muda quanto tempo o servidor pode ficar em silêncio. Os testes usam.
+    #[cfg(test)]
+    pub(crate) fn with_quiet_limit(mut self, quiet: Duration) -> Self {
+        self.agent = agent(quiet);
+        self.quiet = quiet;
+        self
+    }
+
+    pub(crate) fn quiet_limit(&self) -> Duration {
+        self.quiet
     }
 
     fn is_local(&self) -> bool {
@@ -286,7 +321,7 @@ impl Client {
                     format!("HTTP {code}: {detail}")
                 })
             }
-            Err(ureq::Error::Transport(_)) => {
+            Err(ureq::Error::Transport(t)) => {
                 // O erro do ureq fala em "queda da internet", o que confunde
                 // quando o problema é um servidor local fechado.
                 Err(if self.is_local() {
@@ -295,6 +330,8 @@ impl Client {
                          está aberto e se o endereço está certo.",
                         self.base_url
                     )
+                } else if crate::api::connection_dropped(&t) {
+                    format!("A conexão com {} caiu: {t}", self.base_url)
                 } else {
                     format!(
                         "Não consegui falar com {}. Confira a conexão com a internet e se o \
@@ -323,8 +360,9 @@ impl Client {
                 &origin,
                 &self.model,
                 self.context.unwrap_or(crate::ollama::DEFAULT_CONTEXT),
-                self.max_tokens,
+                self.max_tokens.load(Ordering::Relaxed),
                 TEMPERATURE,
+                self.quiet,
                 system,
                 messages,
                 &to_openai_tools(tools),
@@ -337,7 +375,6 @@ impl Client {
             "stream": true,
             // Pede para o uso de tokens vir no fim do fluxo.
             "stream_options": { "include_usage": true },
-            "max_tokens": self.max_tokens,
         });
         if self.is_local() {
             body["temperature"] = json!(TEMPERATURE);
@@ -345,23 +382,42 @@ impl Client {
         if !tools.is_empty() {
             body["tools"] = Value::Array(to_openai_tools(tools));
         }
-        // Para diagnosticar a conversa com o servidor: com a variável de ambiente
-        // GLM_DESKTOP_DEBUG_LOCAL=<arquivo>, cada pedido é guardado nesse arquivo.
-        if let Some(path) = std::env::var_os("GLM_DESKTOP_DEBUG_LOCAL") {
-            let _ = std::fs::write(&path, body.to_string());
-        }
-        let response = match self.post(&body) {
-            Ok(response) => response,
-            // Os modelos mais novos da OpenAI não aceitam `max_tokens`: pedem
-            // `max_completion_tokens`.
-            Err(message) if message.contains("max_completion_tokens") => {
-                if let Some(object) = body.as_object_mut() {
-                    object.remove("max_tokens");
-                    object.insert("max_completion_tokens".to_string(), json!(self.max_tokens));
-                }
-                self.post(&body)?
+        // O teto de tokens, que cada serviço trata de um jeito. Os modelos
+        // mais novos da OpenAI não aceitam `max_tokens`: pedem
+        // `max_completion_tokens`. E cada modelo tem um teto máximo: quando o
+        // serviço recusa o pedido, tenta com metade e guarda o que ele aceitar.
+        let mut limit = self.max_tokens.load(Ordering::Relaxed);
+        let mut renamed = false;
+        let response = loop {
+            let parameter = if renamed {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            if let Some(object) = body.as_object_mut() {
+                object.remove("max_tokens");
+                object.remove("max_completion_tokens");
+                object.insert(parameter.to_string(), json!(limit));
             }
-            Err(message) => return Err(message),
+            // Para diagnosticar a conversa com o servidor: com a variável de ambiente
+            // GLM_DESKTOP_DEBUG_LOCAL=<arquivo>, cada pedido é guardado nesse arquivo.
+            if let Some(path) = std::env::var_os("GLM_DESKTOP_DEBUG_LOCAL") {
+                let _ = std::fs::write(&path, body.to_string());
+            }
+            match self.post(&body) {
+                Ok(response) => break response,
+                Err(message) if !renamed && message.contains("max_completion_tokens") => {
+                    renamed = true;
+                }
+                Err(message) if crate::api::limit_refused(&message) => {
+                    let Some(lower) = crate::api::smaller_limit(limit) else {
+                        return Err(message);
+                    };
+                    limit = lower;
+                    self.max_tokens.store(limit, Ordering::Relaxed);
+                }
+                Err(message) => return Err(message),
+            }
         };
 
         let mut reader = sse::reader(response.into_reader());
@@ -371,13 +427,18 @@ impl Client {
         let mut thought_for: Option<Duration> = None;
         let mut saw_reasoning = false;
         let mut cancelled = false;
+        // O servidor disse que a resposta acabou.
+        let mut saw_end = false;
+        // O começo de uma chamada de ferramenta é avisado uma vez só.
+        let mut told_call = false;
         loop {
             let event = match sse::read_event(&mut reader) {
                 Ok(Some(event)) => event,
                 Ok(None) => break,
-                Err(e) => return Err(format!("A conexão caiu no meio da resposta: {e}")),
+                Err(e) => return Err(crate::api::read_failed(&e)),
             };
             if event.data.trim() == "[DONE]" {
+                saw_end = true;
                 break;
             }
             let Ok(chunk) = serde_json::from_str::<Value>(&event.data) else {
@@ -391,7 +452,11 @@ impl Client {
                 let go_on = match delta {
                     Delta::ToolCall => {
                         thought_for.get_or_insert_with(|| started.elapsed());
-                        true
+                        if std::mem::replace(&mut told_call, true) {
+                            true
+                        } else {
+                            on_event(StreamEvent::ToolCall)
+                        }
                     }
                     Delta::Text(text) => {
                         thought_for.get_or_insert_with(|| started.elapsed());
@@ -409,6 +474,11 @@ impl Client {
             if cancelled {
                 break;
             }
+        }
+        // A resposta sempre termina com o motivo de parar (ou com o fim do
+        // fluxo). Se a conexão se fechou antes disso, ela caiu no meio.
+        if !cancelled && acc.finish.is_none() && !saw_end {
+            return Err(crate::api::CUT_SHORT.to_string());
         }
 
         let mut outcome = acc.finish();
@@ -1189,6 +1259,33 @@ mod tests {
         );
     }
 
+    /// Lê um pedido HTTP inteiro: os bytes e onde começa o corpo.
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (Vec<u8>, usize) {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let (start, length) = loop {
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0, "o cliente fechou a conexão antes de enviar");
+            request.extend_from_slice(&buffer[..n]);
+            if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&request[..at]).to_string();
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                break (at + 4, length);
+            }
+        };
+        while request.len() < start + length {
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            request.extend_from_slice(&buffer[..n]);
+        }
+        (request, start)
+    }
+
     /// Um servidor de mentira: responde o pedido com o texto dado e entrega o
     /// corpo do pedido pelo canal, para o teste conferir o que foi enviado.
     fn fake_server(status: u16, content_type: &str, body: &str) -> (String, Receiver<String>) {
@@ -1200,28 +1297,7 @@ mod tests {
         std::thread::spawn(move || {
             loop {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0u8; 4096];
-                let (start, length) = loop {
-                    let n = stream.read(&mut buffer).unwrap();
-                    assert!(n > 0, "o cliente fechou a conexão antes de enviar");
-                    request.extend_from_slice(&buffer[..n]);
-                    if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&request[..at]).to_string();
-                        let length = head
-                            .lines()
-                            .filter_map(|line| line.split_once(':'))
-                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        break (at + 4, length);
-                    }
-                };
-                while request.len() < start + length {
-                    let n = stream.read(&mut buffer).unwrap();
-                    assert!(n > 0);
-                    request.extend_from_slice(&buffer[..n]);
-                }
+                let (request, start) = read_http_request(&mut stream);
                 // Antes de conversar, o cliente pergunta se este é um Ollama
                 // (`GET /api/version`). A resposta é não.
                 let is_version = request.starts_with(b"GET /api/version");
@@ -1311,6 +1387,163 @@ mod tests {
         assert_eq!(outcome.usage.input_tokens, 12);
         assert_eq!(outcome.usage.output_tokens, 5);
         assert_eq!(outcome.thinking_ms, None);
+    }
+
+    /// Um servidor que recusa os primeiros pedidos com o erro dado e depois
+    /// responde todos com o texto dado. Cada pedido chega pelo canal.
+    fn picky_server(refusals: usize, error: &str, body: &str) -> (String, Receiver<Value>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let error = error.to_string();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            let mut refused = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (request, start) = read_http_request(&mut stream);
+                // Antes de conversar, o cliente pergunta se este é um Ollama.
+                let (code, kind, payload) = if request.starts_with(b"GET /api/version") {
+                    (
+                        404,
+                        "application/json",
+                        "{\"error\":\"not found\"}".to_string(),
+                    )
+                } else {
+                    let _ = tx.send(serde_json::from_slice(&request[start..]).unwrap());
+                    if refused < refusals {
+                        refused += 1;
+                        (400, "application/json", error.clone())
+                    } else {
+                        (200, "text/event-stream", body.clone())
+                    }
+                };
+                let head = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(payload.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (address, rx)
+    }
+
+    const TOO_BIG: &str = "{\"error\":{\"message\":\"Invalid 'max_tokens': must be less than or \
+                           equal to 8192\",\"type\":\"invalid_request_error\"}}";
+    const RENAME: &str = "{\"error\":{\"message\":\"Unsupported parameter: 'max_tokens' is not \
+                         supported with this model. Use 'max_completion_tokens' instead.\",\
+                         \"type\":\"invalid_request_error\"}}";
+
+    #[test]
+    fn lowers_the_limit_when_the_service_refuses_it() {
+        let body = format!(
+            "{}{}data: [DONE]\n\n",
+            chunk(json!({"role":"assistant","content":"ok"})),
+            "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        );
+        // O serviço só aceita até 16384: recusa duas vezes.
+        let (address, sent) = picky_server(2, TOO_BIG, &body);
+        let client = Client::new(&address, "chave", "m", 65_536);
+        let outcome = client.stream("sistema", &[], &[], &mut |_| true).unwrap();
+        assert_eq!(
+            blocks_json(&outcome.blocks),
+            json!([{"type":"text","text":"ok"}])
+        );
+
+        // Cada recusa custa metade do teto, e o que o serviço aceitou fica.
+        let limits: Vec<u64> = sent
+            .try_iter()
+            .map(|request| request["max_tokens"].as_u64().unwrap())
+            .collect();
+        assert_eq!(limits, [65_536, 32_768, 16_384]);
+        client.stream("sistema", &[], &[], &mut |_| true).unwrap();
+        let again: Vec<Value> = sent.try_iter().collect();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0]["max_tokens"], 16_384);
+    }
+
+    #[test]
+    fn renames_the_limit_for_the_models_that_ask_for_another_name() {
+        let body = format!(
+            "{}{}data: [DONE]\n\n",
+            chunk(json!({"role":"assistant","content":"ok"})),
+            "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        );
+        // Primeiro o serviço pede o nome novo; depois recusa o valor nele.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut step = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (request, start) = read_http_request(&mut stream);
+                let (code, kind, payload, last) = if request.starts_with(b"GET /api/version") {
+                    (
+                        404,
+                        "application/json",
+                        "{\"error\":\"not found\"}".to_string(),
+                        false,
+                    )
+                } else {
+                    let _ = tx.send(serde_json::from_slice(&request[start..]).unwrap());
+                    step += 1;
+                    match step {
+                        1 => (400, "application/json", RENAME.to_string(), false),
+                        2 => (
+                            400,
+                            "application/json",
+                            TOO_BIG.replace("max_tokens", "max_completion_tokens"),
+                            false,
+                        ),
+                        _ => (200, "text/event-stream", body.clone(), true),
+                    }
+                };
+                let head = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(payload.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                if last {
+                    break;
+                }
+            }
+        });
+        let client = Client::new(&address, "chave", "m", 65_536);
+        client.stream("sistema", &[], &[], &mut |_| true).unwrap();
+        let requests: Vec<Value> = rx.try_iter().collect();
+        assert_eq!(requests.len(), 3);
+        // O nome muda, o valor não; depois o valor cai.
+        assert_eq!(requests[0]["max_tokens"], 65_536);
+        assert_eq!(requests[1]["max_completion_tokens"], 65_536);
+        assert!(requests[1].get("max_tokens").is_none());
+        assert_eq!(requests[2]["max_completion_tokens"], 32_768);
+    }
+
+    #[test]
+    fn gives_up_when_even_the_minimum_is_refused() {
+        let body = format!(
+            "{}{}data: [DONE]\n\n",
+            chunk(json!({"role":"assistant","content":"ok"})),
+            "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        );
+        let (address, sent) = picky_server(100, TOO_BIG, &body);
+        let client = Client::new(&address, "chave", "m", 65_536);
+        let error = client
+            .stream("sistema", &[], &[], &mut |_| true)
+            .unwrap_err();
+        assert!(
+            error.contains("HTTP 400") && error.contains("max_tokens"),
+            "{error}"
+        );
+        // Sete tentativas: 65536 até 1024, e não desce mais.
+        assert_eq!(sent.try_iter().count(), 7);
     }
 
     #[test]

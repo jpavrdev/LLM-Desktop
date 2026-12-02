@@ -3,7 +3,7 @@
 use super::{icons, md, theme};
 use crate::artifacts;
 use crate::changes;
-use crate::model::{Block, FileChange, Role, Turn, Usage};
+use crate::model::{is_program_notice, Block, FileChange, Role, Turn, Usage};
 use crate::tools;
 use egui::{
     pos2, vec2, Align, Align2, Color32, Layout, Margin, Rect, Sense, Stroke, TextWrapMode, Ui,
@@ -144,37 +144,70 @@ pub fn items_from_history(messages: &[Turn]) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     // Artefatos já criados nesta conversa: a próxima chamada com o mesmo id atualiza.
     let mut created: HashSet<String> = HashSet::new();
+    // A mensagem seguinte do assistente emenda na anterior.
+    let mut merge_next = false;
     for (index, turn) in messages.iter().enumerate() {
         match turn.role {
             Role::User => {
-                if turn.is_only_tool_results() {
+                // O que o usuário escreveu. Avisos do programa vão para o
+                // modelo e não aparecem.
+                let Some(prompt) = turn.content.iter().find_map(|b| match b {
+                    Block::Text { text } if !is_program_notice(text) => Some(text.clone()),
+                    _ => None,
+                }) else {
+                    // Sem texto do usuário: só resultados de ferramenta ou só
+                    // avisos. No segundo caso, o programa mandou o modelo seguir
+                    // depois de uma resposta cortada: o texto dele emenda na
+                    // mensagem anterior.
+                    merge_next |= turn.tool_results().is_empty();
                     continue;
-                }
-                let prompt = turn
-                    .content
-                    .iter()
-                    .find_map(|b| match b {
-                        // Avisos do programa vão para o modelo e não aparecem.
-                        Block::Text { text } if !text.starts_with(changes::NOTICE) => {
-                            Some(text.clone())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                };
                 items.push(Item::User {
                     text: prompt,
                     attachments: turn.attachments.clone(),
                 });
             }
             Role::Assistant => {
-                items.push(Item::Assistant {
-                    text: turn.text(),
-                    thinking: turn.thinking(),
-                    usage: turn.usage,
-                    // Depois de recarregar, a linha continua dizendo quanto
-                    // o modelo pensou.
-                    thinking_ms: turn.thinking_ms,
-                });
+                let text = turn.text();
+                let thinking = turn.thinking();
+                // Depois de recarregar, a linha continua dizendo quanto
+                // o modelo pensou.
+                let mut thinking_ms = turn.thinking_ms;
+                let merged = if merge_next {
+                    match items.last_mut() {
+                        Some(Item::Assistant {
+                            text: into,
+                            thinking: thought,
+                            usage,
+                            thinking_ms: total,
+                        }) => {
+                            into.push_str(&text);
+                            thought.push_str(&thinking);
+                            // O tamanho da conversa é o da resposta mais recente;
+                            // o tempo de pensamento se soma.
+                            *usage = turn.usage;
+                            *total = match (*total, thinking_ms) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                (single, None) => single,
+                                (None, later) => later,
+                            };
+                            thinking_ms = None;
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !merged {
+                    items.push(Item::Assistant {
+                        text,
+                        thinking,
+                        usage: turn.usage,
+                        thinking_ms,
+                    });
+                }
+                merge_next = false;
                 for (id, name, input) in turn.tool_calls() {
                     // Perguntas ao usuário aparecem como pergunta e resposta, não como ferramenta.
                     if name == "ask_user" {
@@ -292,6 +325,25 @@ pub fn push_text_target(live: &mut Vec<Item>) -> &mut Item {
     live.last_mut().expect("acabou de garantir um item")
 }
 
+/// Tira do fim do texto em andamento o que uma tentativa que falhou tinha
+/// posto: a próxima tenta escreve a resposta de novo, e sem isso o texto
+/// ficaria repetido. As contas são em caracteres, como o programa as manda.
+pub fn rewind(live: &mut [Item], drop_text: usize, drop_thinking: usize) {
+    if let Some(Item::Assistant { text, thinking, .. }) = live.last_mut() {
+        drop_chars(text, drop_text);
+        drop_chars(thinking, drop_thinking);
+    }
+}
+
+fn drop_chars(text: &mut String, count: usize) {
+    let keep = text.chars().count().saturating_sub(count);
+    let cut = text
+        .char_indices()
+        .nth(keep)
+        .map_or(text.len(), |(at, _)| at);
+    text.truncate(cut);
+}
+
 /// Nova rodada do modelo depois de ferramentas: começa um texto novo.
 pub fn start_response(live: &mut Vec<Item>) {
     if matches!(live.last(), Some(Item::Assistant { text, thinking, .. }) if text.is_empty() && thinking.is_empty())
@@ -392,9 +444,10 @@ pub fn render(ui: &mut Ui, items: &[Item], view: &mut View) -> Vec<Action> {
                 ..
             } => {
                 if !thinking.trim().is_empty() {
+                    // A linha do raciocínio fica em cima do texto. Cada item
+                    // tem a sua: uma mensagem com texto não é linha de atividade.
                     let only = [item.clone()];
-                    let mut skip = 0;
-                    activity_block(ui, &only, &mut skip, view, &mut actions);
+                    activity_rows(ui, &only, index, false, view, &mut actions);
                     ui.add_space(4.0);
                 }
                 if !text.trim().is_empty() {
@@ -448,7 +501,44 @@ fn activity_block(
     while items.get(*index).is_some_and(is_activity) {
         *index += 1;
     }
-    let steps = &items[start..*index];
+    // Se o bloco vai até o fim da conversa e o assistente está trabalhando,
+    // a última linha pode ser o raciocínio que está chegando.
+    let arriving = view.busy && *index == items.len();
+    activity_rows(ui, &items[start..*index], start, arriving, view, actions);
+}
+
+/// Quanto do raciocínio aparece enquanto ele chega, em caracteres. Mostra-se
+/// o fim, que é o que o modelo está pensando agora: o texto inteiro, que pode
+/// ser longo, voltaria a ser desenhado a cada instante.
+const ARRIVING_CHARS: usize = 800;
+
+/// O pedaço final de um texto, com até `max` caracteres. Começa numa quebra
+/// de linha, quando ela está perto do começo do pedaço.
+fn tail<'a>(text: &'a str, max: usize) -> &'a str {
+    if text.chars().count() <= max {
+        return text;
+    }
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(max - 1)
+        .map_or(0, |(at, _)| at);
+    match text[start..].find('\n') {
+        Some(at) if at < 200 => &text[start + at + 1..],
+        _ => &text[start..],
+    }
+}
+
+/// As linhas de uma sequência de atividade. `arriving` diz se a última pode
+/// ser o raciocínio em andamento, que vem aberto.
+fn activity_rows(
+    ui: &mut Ui,
+    steps: &[Item],
+    start: usize,
+    arriving: bool,
+    view: &mut View,
+    actions: &mut Vec<Action>,
+) {
     let last = steps.len().saturating_sub(1);
 
     egui::Frame::new()
@@ -471,22 +561,37 @@ fn activity_block(
                     Item::Assistant {
                         thinking,
                         thinking_ms,
+                        text,
                         ..
-                    } => activity_row(
-                        ui,
-                        id,
-                        &thought_label(*thinking_ms),
-                        Step::Neutral,
-                        false,
-                        first,
-                        position == last,
-                        |ui| {
-                            ui.add_space(2.0);
-                            prose(ui, thinking, start + position);
-                            ui.add_space(4.0);
-                        },
-                        |_| {},
-                    ),
+                    } => {
+                        // Enquanto o modelo pensa, o raciocínio aparece chegando.
+                        // Fechado, um raciocínio longo parece travamento.
+                        let arriving = arriving && position == last && text.trim().is_empty();
+                        let shown = if arriving {
+                            tail(thinking, ARRIVING_CHARS)
+                        } else {
+                            thinking.as_str()
+                        };
+                        activity_row(
+                            ui,
+                            id,
+                            &thought_label(*thinking_ms),
+                            if arriving {
+                                Step::Running
+                            } else {
+                                Step::Neutral
+                            },
+                            arriving,
+                            first,
+                            position == last,
+                            |ui| {
+                                ui.add_space(2.0);
+                                prose(ui, shown, start + position);
+                                ui.add_space(4.0);
+                            },
+                            |_| {},
+                        )
+                    }
                     Item::Tool {
                         id: call,
                         name,
@@ -1804,7 +1909,7 @@ mod tests {
         };
         let notice = format!(
             "{}O usuário desfez a alteração.</aviso_do_programa>",
-            changes::NOTICE
+            crate::model::NOTICE
         );
         let history = vec![
             turn(
@@ -2054,5 +2159,381 @@ mod tests {
         assert!(tool_input(&live, "nada", "artifact").is_none());
         // Só a ferramenta pedida: outra com o mesmo id não vale.
         assert!(tool_input(&live, "a", "write_file").is_none());
+    }
+
+    fn said(text: &str) -> Block {
+        Block::Text {
+            text: text.to_string(),
+        }
+    }
+
+    fn turn(role: Role, content: Vec<Block>) -> Turn {
+        Turn {
+            role,
+            content,
+            attachments: Vec::new(),
+            usage: None,
+            thinking_ms: None,
+            helper_traces: Vec::new(),
+            file_changes: Vec::new(),
+        }
+    }
+
+    fn texts(items: &[Item]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item {
+                Item::User { text, .. } => format!("usuário: {text}"),
+                Item::Assistant { text, .. } => format!("assistente: {text}"),
+                Item::Tool { summary, .. } => format!("ferramenta: {summary}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_answer_cut_by_the_limit_shows_as_one_message() {
+        // O programa mandou o modelo continuar: o aviso some da tela e o texto
+        // emenda na mensagem que foi cortada.
+        let history = vec![
+            turn(Role::User, vec![said("Explique")]),
+            Turn {
+                usage: Some(Usage {
+                    input_tokens: 1_000,
+                    output_tokens: 2_000,
+                    ..Default::default()
+                }),
+                thinking_ms: Some(4_000),
+                ..turn(Role::Assistant, vec![said("A primeira parte da resp")])
+            },
+            turn(
+                Role::User,
+                vec![said(&crate::model::program_notice(
+                    "Continue exatamente de onde parou.",
+                ))],
+            ),
+            Turn {
+                usage: Some(Usage {
+                    input_tokens: 3_100,
+                    output_tokens: 500,
+                    ..Default::default()
+                }),
+                thinking_ms: Some(1_000),
+                ..turn(Role::Assistant, vec![said("osta, até o fim.")])
+            },
+        ];
+        let items = items_from_history(&history);
+        assert_eq!(
+            texts(&items),
+            [
+                "usuário: Explique",
+                "assistente: A primeira parte da resposta, até o fim."
+            ]
+        );
+        // O tamanho é o da resposta mais recente; o tempo de pensamento se soma.
+        let Item::Assistant {
+            usage, thinking_ms, ..
+        } = &items[1]
+        else {
+            unreachable!()
+        };
+        assert_eq!(usage.map(|usage| usage.input_tokens), Some(3_100));
+        assert_eq!(*thinking_ms, Some(5_000));
+    }
+
+    #[test]
+    fn program_notices_never_show_as_a_message() {
+        // Só raciocínio antes do aviso: nada ficou no histórico do assistente, e
+        // o aviso não vira bolha vazia.
+        let items = items_from_history(&[
+            turn(Role::User, vec![said("Monte o projeto")]),
+            turn(
+                Role::User,
+                vec![said(&crate::model::program_notice("Responda agora."))],
+            ),
+            turn(Role::Assistant, vec![said("Feito.")]),
+        ]);
+        assert_eq!(
+            texts(&items),
+            ["usuário: Monte o projeto", "assistente: Feito."]
+        );
+        // Resultados de ferramenta com um aviso no fim também não aparecem.
+        let items = items_from_history(&[
+            turn(
+                Role::Assistant,
+                vec![Block::ToolUse {
+                    id: "t".to_string(),
+                    name: "read_file".to_string(),
+                    input: json!({"path": "a.txt"}),
+                }],
+            ),
+            turn(
+                Role::User,
+                vec![
+                    Block::ToolResult {
+                        tool_use_id: "t".to_string(),
+                        content: "alpha=1".to_string(),
+                        is_error: false,
+                    },
+                    said(&crate::model::program_notice("As chamadas acima rodaram.")),
+                ],
+            ),
+            turn(Role::Assistant, vec![said("alpha vale 1.")]),
+        ]);
+        // (A resposta com a chamada entra como mensagem vazia, como sempre:
+        // o que se vê é a linha da ferramenta.)
+        assert_eq!(
+            texts(&items),
+            [
+                "assistente: ",
+                "ferramenta: Ler o arquivo a.txt",
+                "assistente: alpha vale 1."
+            ]
+        );
+    }
+
+    /// Uma tentativa que falhou tira do fim da mensagem o que ela tinha posto,
+    /// e deixa o que veio antes: a próxima tentativa escreve a resposta de novo.
+    #[test]
+    fn a_failed_attempt_takes_back_what_it_had_written() {
+        let mut live: Vec<Item> = Vec::new();
+        start_response(&mut live);
+        if let Item::Assistant { text, thinking, .. } = push_text_target(&mut live) {
+            text.push_str("Primeira parte. ");
+            thinking.push_str("pensei ");
+        }
+        // A tentativa que falhou tinha posto isto…
+        if let Item::Assistant { text, thinking, .. } = push_text_target(&mut live) {
+            text.push_str("Repetindo ção");
+            thinking.push_str("e depois");
+        }
+        rewind(
+            &mut live,
+            "Repetindo ção".chars().count(),
+            "e depois".chars().count(),
+        );
+        let Item::Assistant { text, thinking, .. } = &live[0] else {
+            panic!("deveria ser um texto do assistente");
+        };
+        assert_eq!(text, "Primeira parte. ");
+        assert_eq!(thinking, "pensei ");
+
+        // A resposta nova emenda sem repetir nada.
+        if let Item::Assistant { text, .. } = push_text_target(&mut live) {
+            text.push_str("A resposta inteira.");
+        }
+        let Item::Assistant { text, .. } = &live[0] else {
+            panic!("deveria ser um texto do assistente");
+        };
+        assert_eq!(text, "Primeira parte. A resposta inteira.");
+
+        // Uma resposta que vinha de antes da execução (depois de um corte)
+        // também fica inteira.
+        let mut live = vec![
+            Item::Assistant {
+                text: "Texto anterior. ".to_string(),
+                thinking: String::new(),
+                usage: None,
+                thinking_ms: None,
+            },
+            Item::Tool {
+                id: "t".to_string(),
+                name: "list_dir".to_string(),
+                summary: "Ler a pasta".to_string(),
+                input: json!({}),
+                output: Some("a.txt".to_string()),
+                is_error: false,
+                helper: None,
+                change: None,
+            },
+        ];
+        start_response(&mut live);
+        if let Item::Assistant { text, .. } = push_text_target(&mut live) {
+            text.push_str("pela metade");
+        }
+        rewind(&mut live, "pela metade".chars().count(), 0);
+        assert_eq!(
+            live.len(),
+            3,
+            "não tira a linha da ferramenta nem a mensagem"
+        );
+        let Item::Assistant { text, .. } = &live[0] else {
+            panic!("deveria ser um texto do assistente");
+        };
+        assert_eq!(text, "Texto anterior. ");
+        // Pedir mais do que há não passa do começo.
+        rewind(&mut live, 5_000, 0);
+        let Item::Assistant { text, .. } = &live[2] else {
+            panic!("deveria ser um texto do assistente");
+        };
+        assert_eq!(text, "");
+    }
+
+    /// Uma resposta do assistente, com ou sem raciocínio.
+    fn assistant(text: &str, thinking: &str, thinking_ms: Option<u64>) -> Item {
+        Item::Assistant {
+            text: text.to_string(),
+            thinking: thinking.to_string(),
+            usage: None,
+            thinking_ms,
+        }
+    }
+
+    /// Onde fica a linha de raciocínio de uma resposta que começa no alto: é a
+    /// primeira coisa desenhada, com 26 pixels de altura.
+    fn on_line(block: Rect) -> egui::Pos2 {
+        pos2(block.left() + 120.0, block.top() + 13.0)
+    }
+
+    /// Uma resposta com texto também tem a linha do raciocínio, em cima do
+    /// texto. Antes ela nem aparecia.
+    #[test]
+    fn the_reasoning_of_an_answer_with_text_has_its_own_line() {
+        let plain = assistant("Resposta.", "", Some(1_000));
+        let thought = assistant("Resposta.", "Primeiro pensei um bocado.", Some(4_700));
+        let ctx = egui::Context::default();
+        let (_, without) = drawn(&ctx, vec![plain], Vec::new(), &[], false);
+        let (_, closed) = drawn(&ctx, vec![thought.clone()], Vec::new(), &[], false);
+        // A linha ocupa 26 pixels, mais o espaço em volta dela.
+        let added = closed.height() - without.height();
+        assert!(
+            (26.0..=40.0).contains(&added),
+            "{added} ({without:?} {closed:?})"
+        );
+        // Fechada por padrão; um clique na linha abre o raciocínio.
+        let _ = drawn(
+            &ctx,
+            vec![thought.clone()],
+            test_ui::tap(on_line(closed)),
+            &[],
+            false,
+        );
+        let (_, open) = drawn(&ctx, vec![thought], Vec::new(), &[], false);
+        assert!(
+            open.height() > closed.height() + 20.0,
+            "{open:?} {closed:?}"
+        );
+    }
+
+    /// Abrir o raciocínio de uma resposta não abre o das outras.
+    #[test]
+    fn each_answer_opens_its_own_reasoning() {
+        let first = assistant("Primeira.", "Pensei isto.", Some(1_000));
+        let second = assistant(
+            "Segunda.",
+            "Pensei aquilo bem mais devagar, com várias linhas de raciocínio para a \
+             diferença de altura aparecer quando abre.\n\nMais um parágrafo, para abrir \
+             mais alto ainda.",
+            Some(2_000),
+        );
+        let ctx = egui::Context::default();
+        let (_, both_closed) = drawn(
+            &ctx,
+            vec![first.clone(), second.clone()],
+            Vec::new(),
+            &[],
+            false,
+        );
+        let _ = drawn(
+            &ctx,
+            vec![first.clone(), second.clone()],
+            test_ui::tap(on_line(both_closed)),
+            &[],
+            false,
+        );
+        let (_, both) = drawn(
+            &ctx,
+            vec![first.clone(), second.clone()],
+            Vec::new(),
+            &[],
+            false,
+        );
+
+        // Sozinhas, em outra conversa: a primeira aberta pelo mesmo clique e a
+        // segunda fechada.
+        let fresh = egui::Context::default();
+        let (_, one_closed) = drawn(&fresh, vec![first.clone()], Vec::new(), &[], false);
+        let _ = drawn(
+            &fresh,
+            vec![first.clone()],
+            test_ui::tap(on_line(one_closed)),
+            &[],
+            false,
+        );
+        let (_, one_open) = drawn(&fresh, vec![first], Vec::new(), &[], false);
+        // Em outra conversa ainda, porque sozinha ela fica no lugar da primeira.
+        let (_, two_closed) = drawn(
+            &egui::Context::default(),
+            vec![second],
+            Vec::new(),
+            &[],
+            false,
+        );
+        // Entre as duas respostas há 6 pixels, e sozinha cada uma leva 12 no fim.
+        let expected = one_open.height() + two_closed.height() - 6.0;
+        assert!(
+            (both.height() - expected).abs() < 1.5,
+            "as duas: {} | esperado {expected}",
+            both.height()
+        );
+    }
+
+    /// Enquanto o modelo pensa, o raciocínio aparece chegando. Fechado, um
+    /// raciocínio longo parece travamento.
+    #[test]
+    fn the_reasoning_shows_arriving_while_the_model_thinks() {
+        let ctx = egui::Context::default();
+        let (_, arriving) = drawn(
+            &ctx,
+            vec![assistant("", "Estou pensando na resposta.", None)],
+            Vec::new(),
+            &[],
+            true,
+        );
+        let (_, saved) = drawn(
+            &egui::Context::default(),
+            vec![assistant("", "Estou pensando na resposta.", None)],
+            Vec::new(),
+            &[],
+            false,
+        );
+        assert!(
+            arriving.height() > saved.height() + 20.0,
+            "{arriving:?} {saved:?}"
+        );
+
+        // Quando o texto começa a chegar, a linha se fecha e dá lugar ao texto.
+        let writing = assistant("Agora vou responder.", "Estou pensando na resposta.", None);
+        let (_, with_text) = drawn(
+            &egui::Context::default(),
+            vec![writing.clone()],
+            Vec::new(),
+            &[],
+            true,
+        );
+        let (_, after) = drawn(
+            &egui::Context::default(),
+            vec![writing],
+            Vec::new(),
+            &[],
+            false,
+        );
+        assert!(
+            (with_text.height() - after.height()).abs() < 1.0,
+            "{with_text:?} {after:?}"
+        );
+    }
+
+    #[test]
+    fn the_arriving_reasoning_shows_its_end() {
+        assert_eq!(tail("curto", 10), "curto");
+        // Corta numa quebra de linha perto do começo do pedaço.
+        let long = format!("{}\núltima linha ção", "a".repeat(1000));
+        let shown = tail(&long, 100);
+        assert_eq!(shown, "última linha ção");
+        assert!(long.ends_with(shown));
+        // Sem quebra de linha ali, corta onde for, sem partir uma letra.
+        let plain = "ç".repeat(500);
+        assert_eq!(tail(&plain, 100).chars().count(), 100);
+        assert!(plain.ends_with(tail(&plain, 100)));
     }
 }

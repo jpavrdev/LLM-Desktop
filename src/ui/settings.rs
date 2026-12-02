@@ -232,14 +232,18 @@ impl App {
                     ui.add(
                         egui::DragValue::new(&mut self.draft.max_tokens)
                             .range(1024..=131_072)
-                            .speed(200.0)
+                            .speed(2000.0)
                             .suffix(" tokens"),
                     );
-                    ui.label(theme::label(
-                        "Aumente se as respostas longas forem cortadas.",
-                        13.0,
-                        theme::MUTED,
-                    ));
+                    ui.add(
+                        egui::Label::new(theme::label(
+                            "Teto de cada resposta, contando o raciocínio. Se bater nele, o assistente \
+                             segue sozinho.",
+                            13.0,
+                            theme::MUTED,
+                        ))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
                 });
                 ui.add_space(8.0);
 

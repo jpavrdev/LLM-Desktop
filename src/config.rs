@@ -164,12 +164,58 @@ fn default_model() -> String {
     "glm-5.4".to_string()
 }
 
+/// Até onde pode ir uma resposta, contando o raciocínio. Os modelos GLM-5
+/// aceitam até 128 mil tokens de saída (documentação da Z.ai), então este teto
+/// deixa o modelo pensar e escrever uma tarefa longa sem ser cortado. Antes
+/// era 8192, e uma tarefa grande morria no meio: às vezes o raciocínio sozinho
+/// gastava tudo.
+pub const DEFAULT_MAX_TOKENS: u32 = 65_536;
+
+/// O limite que o programa usava antes de [`DEFAULT_MAX_TOKENS`]. Quem ainda
+/// tem esse valor no arquivo não o escolheu: era o padrão.
+const OLD_DEFAULT_MAX_TOKENS: u32 = 8192;
+
+/// O mínimo para uma resposta, mesmo com a conversa cheia.
+pub const MIN_ANSWER_TOKENS: u32 = 1024;
+
+/// Folga entre o tamanho conhecido da conversa e o teto da resposta, para
+/// mudanças depois da última medição (a resposta anterior inteira e o que o
+/// usuário acabou de escrever).
+const ANSWER_MARGIN: u64 = 4096;
+
 fn default_max_tokens() -> u32 {
-    8192
+    DEFAULT_MAX_TOKENS
 }
 
 fn default_effort() -> String {
     "high".to_string()
+}
+
+/// O limite de resposta de fábrica mudou. Quem tem o antigo guardado não o
+/// escolheu: passa para o de agora. Devolve se mudou.
+fn use_new_default_limit(saved: bool, max_tokens: &mut u32) -> bool {
+    if saved && *max_tokens == OLD_DEFAULT_MAX_TOKENS {
+        *max_tokens = default_max_tokens();
+        true
+    } else {
+        false
+    }
+}
+
+/// Quanto a resposta pode ter: o limite escolhido, ou menos quando a janela do
+/// modelo é conhecida e não comporta a conversa mais uma resposta inteira.
+/// Nunca fica abaixo de [`MIN_ANSWER_TOKENS`]: com a conversa no limite, a
+/// resposta já vai sair curta de qualquer jeito.
+pub fn answer_limit(wanted: u32, window: Option<u64>, used: Option<u64>) -> u32 {
+    let Some(window) = window else {
+        return wanted;
+    };
+    let fits = u32::try_from(window).unwrap_or(wanted);
+    let Some(used) = used else {
+        return wanted.min(fits);
+    };
+    let room = u32::try_from(window.saturating_sub(used + ANSWER_MARGIN)).unwrap_or(0);
+    wanted.min(fits).min(room.max(MIN_ANSWER_TOKENS))
 }
 
 impl Default for Config {
@@ -201,16 +247,38 @@ impl Config {
     }
 
     pub fn load() -> Config {
-        let mut cfg = match fs::read_to_string(Self::path()) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Config::default(),
+        let saved = fs::read_to_string(Self::path()).ok();
+        let mut cfg = match &saved {
+            Some(text) => serde_json::from_str(text).unwrap_or_default(),
+            None => Config::default(),
         };
         if cfg.api_key.is_empty() {
             cfg.api_key = std::env::var("ZAI_API_KEY")
                 .or_else(|_| std::env::var("ANTHROPIC_AUTH_TOKEN"))
                 .unwrap_or_default();
         }
+        // O limite de fábrica mudou: ver `use_new_default_limit`.
+        if use_new_default_limit(saved.is_some(), &mut cfg.max_tokens) {
+            let _ = cfg.save();
+        }
         cfg
+    }
+
+    /// O teto de tokens para a próxima resposta: o que o usuário escolheu,
+    /// diminuído quando a janela do modelo não comporta a conversa mais uma
+    /// resposta inteira. `used` é o tamanho da conversa segundo a última
+    /// resposta do modelo, quando já houve uma.
+    pub fn answer_limit(&self, used: Option<u64>) -> u32 {
+        let (window, used) = match self.other_model() {
+            // No servidor local o teto é o contexto dele; o servidor para
+            // sozinho quando a conversa enche.
+            Some(model) if model.source.is_local() => (Some(u64::from(model.context)), None),
+            // Dos outros serviços não se sabe a janela: o limite escolhido vai
+            // inteiro, e o que o serviço recusar ele mesmo abaixa (ver os clientes).
+            Some(_) => (None, used),
+            None => (self.context_window(), used),
+        };
+        answer_limit(self.max_tokens, window, used)
     }
 
     /// O nível de raciocínio para mandar à API, ou `None` se o valor salvo não
@@ -308,6 +376,71 @@ mod tests {
         assert!(cfg.other_model().is_none());
         assert!(!is_ready(&cfg));
         assert_eq!(cfg.active_label(), "glm-5.4");
+    }
+
+    #[test]
+    fn the_old_factory_limit_moves_to_the_new_one() {
+        assert!(DEFAULT_MAX_TOKENS > OLD_DEFAULT_MAX_TOKENS);
+        // Quem tem o limite de fábrica antigo guardado não o escolheu.
+        let mut limit = OLD_DEFAULT_MAX_TOKENS;
+        assert!(use_new_default_limit(true, &mut limit));
+        assert_eq!(limit, DEFAULT_MAX_TOKENS);
+        // Sem arquivo salvo, o padrão de agora já vale: nada a mudar.
+        let mut fresh = OLD_DEFAULT_MAX_TOKENS;
+        assert!(!use_new_default_limit(false, &mut fresh));
+        // Limite que o usuário escolheu fica como está.
+        let mut chosen = OLD_DEFAULT_MAX_TOKENS + 1;
+        assert!(!use_new_default_limit(true, &mut chosen));
+        assert_eq!(chosen, OLD_DEFAULT_MAX_TOKENS + 1);
+        let mut small = 4096;
+        assert!(!use_new_default_limit(true, &mut small));
+        assert_eq!(small, 4096);
+    }
+
+    #[test]
+    fn the_limit_of_an_answer_shrinks_when_the_window_is_almost_full() {
+        // Janela desconhecida (outros serviços): o limite escolhido vai inteiro.
+        assert_eq!(answer_limit(65_536, None, Some(10_000)), 65_536);
+        // Janela com folga: o limite escolhido.
+        assert_eq!(answer_limit(65_536, Some(200_000), Some(20_000)), 65_536);
+        // Quase no fim da janela: só o que cabe, menos a margem.
+        assert_eq!(answer_limit(65_536, Some(200_000), Some(150_000)), 45_904);
+        assert_eq!(answer_limit(65_536, Some(200_000), Some(191_808)), 4_096);
+        // Sem espaço para a margem: nunca abaixo do mínimo.
+        assert_eq!(
+            answer_limit(65_536, Some(200_000), Some(195_904)),
+            MIN_ANSWER_TOKENS
+        );
+        assert_eq!(
+            answer_limit(65_536, Some(200_000), Some(199_500)),
+            MIN_ANSWER_TOKENS
+        );
+        // Sem medição da conversa ainda: a primeira mensagem, ou um servidor
+        // local (cuja janela é o próprio contexto).
+        assert_eq!(answer_limit(65_536, Some(1_000_000), None), 65_536);
+        assert_eq!(answer_limit(65_536, Some(8_192), None), 8_192);
+    }
+
+    /// O limite, com a janela do modelo que está em uso.
+    #[test]
+    fn the_limit_follows_the_model_in_use() {
+        let mut cfg = Config {
+            max_tokens: 65_536,
+            ..Config::default()
+        };
+        assert_eq!(cfg.model, "glm-5.4");
+        assert_eq!(cfg.answer_limit(Some(950_000)), 45_904);
+        cfg.model = "glm-5.1".to_string();
+        assert_eq!(cfg.answer_limit(Some(150_000)), 45_904);
+        cfg.context_window = Some(50_000);
+        assert_eq!(cfg.answer_limit(Some(20_000)), 25_904);
+        // Modelo local: a janela é o contexto dele, sem medição.
+        cfg.other_models.push(local("a"));
+        cfg.active_other = Some("a".to_string());
+        assert_eq!(cfg.answer_limit(Some(7_000)), 8_192);
+        // Outro serviço: não se sabe a janela.
+        cfg.other_models[0].source = Source::OpenAi;
+        assert_eq!(cfg.answer_limit(Some(7_000)), 65_536);
     }
 
     #[test]

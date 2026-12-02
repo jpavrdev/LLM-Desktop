@@ -16,7 +16,8 @@ pub const DEFAULT_CONTEXT: u32 = 8192;
 
 /// Faz uma chamada com streaming pela API do Ollama. `origin` é o endereço sem
 /// caminho (`http://localhost:11434`). O retorno de `on_event` controla o fluxo:
-/// `false` significa que o usuário pediu para parar.
+/// `false` significa que o usuário pediu para parar. `quiet` é quanto tempo o
+/// servidor pode ficar sem mandar nada.
 #[allow(clippy::too_many_arguments)]
 pub fn stream(
     origin: &str,
@@ -24,6 +25,7 @@ pub fn stream(
     context: u32,
     max_tokens: u32,
     temperature: f32,
+    quiet: Duration,
     system: &str,
     messages: &[Turn],
     tools: &[Value],
@@ -52,7 +54,11 @@ pub fn stream(
     if let Some(path) = std::env::var_os("GLM_DESKTOP_DEBUG_LOCAL") {
         let _ = std::fs::write(&path, body.to_string());
     }
-    let response = match ureq::post(&format!("{origin}/api/chat"))
+    let response = match ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(quiet)
+        .build()
+        .post(&format!("{origin}/api/chat"))
         .set("Content-Type", "application/json")
         .send_string(&body.to_string())
     {
@@ -80,8 +86,12 @@ pub fn stream(
     let mut thought_for: Option<Duration> = None;
     let mut saw_reasoning = false;
     let mut cancelled = false;
+    // O servidor disse que a resposta acabou.
+    let mut saw_end = false;
+    // O começo de uma chamada de ferramenta é avisado uma vez só.
+    let mut told_call = false;
     for line in reader.lines() {
-        let line = line.map_err(|e| format!("A conexão caiu no meio da resposta: {e}"))?;
+        let line = line.map_err(|e| crate::api::read_failed(&e))?;
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -92,7 +102,11 @@ pub fn stream(
             let go_on = match delta {
                 Delta::ToolCall => {
                     thought_for.get_or_insert_with(|| started.elapsed());
-                    true
+                    if std::mem::replace(&mut told_call, true) {
+                        true
+                    } else {
+                        on_event(StreamEvent::ToolCall)
+                    }
                 }
                 Delta::Text(text) => {
                     thought_for.get_or_insert_with(|| started.elapsed());
@@ -107,9 +121,17 @@ pub fn stream(
                 cancelled = true;
             }
         }
-        if cancelled || value["done"].as_bool() == Some(true) {
+        if value["done"].as_bool() == Some(true) {
+            saw_end = true;
+        }
+        if cancelled || saw_end {
             break;
         }
+    }
+    // A resposta sempre termina com `done: true`. Se a conexão se fechou antes
+    // disso, ela caiu no meio.
+    if !cancelled && !saw_end {
+        return Err(crate::api::CUT_SHORT.to_string());
     }
 
     let mut outcome = acc.finish();

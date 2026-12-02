@@ -8,12 +8,12 @@
 //! confirmação. Arquivo de chaves e senhas ele nem lê: se for preciso, o
 //! assistente principal lê, com a confirmação de sempre.
 
-use crate::agent::{send, Backend, Engine, Event};
+use crate::agent::{ask_model, send, Backend, Engine, Event, Pace};
 use crate::model::{Block, HelperStep, Role, Turn};
 use crate::tools::{self, ToolContext};
 use serde_json::Value;
 use std::sync::mpsc::Sender;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Nome da ferramenta do assistente que passa a tarefa.
@@ -29,10 +29,6 @@ const MAX_STEPS: usize = 25;
 
 /// Até onde vai a resposta do auxiliar, em caracteres.
 const MAX_ANSWER_CHARS: usize = 20_000;
-
-/// Quanto esperar, em segundos, antes de repetir um pedido que o serviço
-/// recusou por limite de requisições.
-const RETRY_WAITS: [u64; 2] = [2, 5];
 
 /// O que um auxiliar devolveu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,30 +114,33 @@ fn lock(mutex: &Mutex<usize>) -> std::sync::MutexGuard<'_, usize> {
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     engine: &Engine,
-    client: &Backend,
+    client: &Arc<Backend>,
     tool_ctx: &ToolContext,
     id: &str,
     task: &str,
     tx: &Sender<Event>,
     egui: &egui::Context,
     gate: &Gate,
+    pace: &Pace,
 ) -> Outcome {
     if !gate.enter(engine) {
         return Outcome::failed("O auxiliar foi interrompido antes de começar.");
     }
-    let outcome = work(engine, client, tool_ctx, id, task, tx, egui);
+    let outcome = work(engine, client, tool_ctx, id, task, tx, egui, pace);
     gate.leave();
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn work(
     engine: &Engine,
-    client: &Backend,
+    client: &Arc<Backend>,
     tool_ctx: &ToolContext,
     id: &str,
     task: &str,
     tx: &Sender<Event>,
     egui: &egui::Context,
+    pace: &Pace,
 ) -> Outcome {
     let started = Instant::now();
     let system = prompt(Some(tool_ctx.workspace.as_path()));
@@ -178,7 +177,7 @@ fn work(
                 started,
             );
         }
-        let outcome = match ask(engine, client, &system, &history, &definitions) {
+        let outcome = match ask(engine, client, &system, &history, &definitions, pace) {
             Ok(outcome) => outcome,
             Err(message) => {
                 let stop = if engine.is_cancelled() {
@@ -342,45 +341,33 @@ fn execute(tool_ctx: &ToolContext, name: &str, input: &Value) -> Result<String, 
     tools::execute(tool_ctx, name, input)
 }
 
-/// O pedido ao modelo, repetido quando o serviço recusa por limite de
-/// requisições: com vários auxiliares ao mesmo tempo, acontece.
+/// O pedido ao modelo. Quedas de conexão e servidor calado são tratados como
+/// no assistente (ver `agent::ask_model`). O que chega do modelo não vai para
+/// a interface: ela só mostra os passos do auxiliar.
+#[allow(clippy::too_many_arguments)]
 fn ask(
     engine: &Engine,
-    client: &Backend,
+    client: &Arc<Backend>,
     system: &str,
     history: &[Turn],
     definitions: &[Value],
+    pace: &Pace,
 ) -> Result<crate::api::Outcome, String> {
-    let mut attempt = 0;
-    loop {
-        let outcome = client.stream(system, history, definitions, &mut |_| {
-            !engine.is_cancelled()
-        });
-        let limited = outcome
-            .as_ref()
-            .err()
-            .is_some_and(|message| message.starts_with("HTTP 429"));
-        if !limited || attempt == RETRY_WAITS.len() || engine.is_cancelled() {
-            return outcome;
-        }
-        // Cancelado enquanto esperava: devolve a recusa, sem tentar de novo.
-        if !hold(engine, Duration::from_secs(RETRY_WAITS[attempt])) {
-            return outcome;
-        }
-        attempt += 1;
-    }
-}
-
-/// Espera o tempo dado, em pedaços, para largar logo se o usuário cancelar.
-fn hold(engine: &Engine, total: Duration) -> bool {
-    let started = Instant::now();
-    while started.elapsed() < total {
-        if engine.is_cancelled() {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100).min(total - started.elapsed()));
-    }
-    !engine.is_cancelled()
+    let (tx, _keep) = std::sync::mpsc::channel();
+    let egui = egui::Context::default();
+    ask_model(
+        engine,
+        client,
+        system,
+        history,
+        definitions,
+        &tx,
+        &egui,
+        pace,
+    )
+    .map_err(|lost| {
+        lost.unwrap_or_else(|| "A interface fechou enquanto o auxiliar trabalhava.".to_string())
+    })
 }
 
 /// A resposta do auxiliar cabe na conversa principal: se for maior, corta e avisa.
@@ -428,7 +415,7 @@ mod tests {
             workspace,
             skills: Vec::new(),
             browser: None,
-            mode: crate::agent::PermissionMode::Automatic,
+            mode: crate::agent::Mode::new(crate::agent::PermissionMode::Automatic),
             changes: None,
         }
     }
@@ -539,9 +526,9 @@ mod tests {
         engine.cancel();
         assert!(!gate.enter(&engine), "cancelado, não espera a vez");
         assert!(
-            !hold(&engine, Duration::from_secs(30)),
+            !engine.hold(Duration::from_secs(30)),
             "cancelado, não espera o tempo"
         );
-        assert!(hold(&Engine::new(), Duration::from_millis(150)));
+        assert!(Engine::new().hold(Duration::from_millis(150)));
     }
 }

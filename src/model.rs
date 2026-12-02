@@ -49,6 +49,21 @@ pub enum Block {
     },
 }
 
+/// Como um aviso do programa começa e termina dentro da mensagem do usuário.
+/// Ele vai para o modelo e não aparece na conversa.
+pub const NOTICE: &str = "<aviso_do_programa>";
+const NOTICE_END: &str = "</aviso_do_programa>";
+
+/// Um aviso do programa, para ir dentro da mensagem do usuário.
+pub fn program_notice(text: &str) -> String {
+    format!("{NOTICE}{text}{NOTICE_END}")
+}
+
+/// Se um texto começa como aviso do programa.
+pub fn is_program_notice(text: &str) -> bool {
+    text.starts_with(NOTICE)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(default)]
